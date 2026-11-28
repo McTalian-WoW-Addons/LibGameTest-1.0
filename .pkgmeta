@@ -1,0 +1,9 @@
+package-as: LibGameTest-1.0
+
+ignore:
+  - spec
+  - Makefile
+  - README.md
+  - .busted
+  - libgametest-1.0-1.rockspec
+  - .github

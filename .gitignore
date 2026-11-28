@@ -1,0 +1,3 @@
+luacov.*.out
+luacov-html/
+.DS_Store
