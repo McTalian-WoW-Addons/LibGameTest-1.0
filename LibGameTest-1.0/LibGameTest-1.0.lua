@@ -156,7 +156,7 @@ local Store = {}
 Store.__index = Store
 
 --- Create a store that keeps suite results in a table that is saved with the addon.
----@param opts {root: fun(): table?, addonVersion?: string|fun(): string, print?: fun(text: string), maxNotes?: number}
+---@param opts {root: fun(): table?, addonVersion?: string|fun(): string, printLine?: fun(text: string), maxNotes?: number}
 --- `root` returns the table the suites live in (for example `MyDB.global.testResults`),
 --- creating it when it does not exist yet, or nil while the saved variables are not ready.
 ---@return LibGameTestStore
@@ -165,7 +165,7 @@ function lib:NewResultsStore(opts)
 	local store = setmetatable({}, Store)
 	store.rootFn = opts.root
 	store.addonVersion = opts.addonVersion
-	store.print = opts.print or print
+	store.printLine = opts.printLine or print
 	store.maxNotes = opts.maxNotes or 200
 	return store
 end
@@ -208,7 +208,7 @@ end
 ---@param suite string
 ---@param text string
 function Store:Note(suite, text)
-	self.print(text)
+	self.printLine(text)
 	local entry = self:_entry(suite)
 	if entry and #entry.notes < self.maxNotes then
 		entry.notes[#entry.notes + 1] = text

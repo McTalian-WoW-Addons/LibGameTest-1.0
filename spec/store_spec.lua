@@ -11,7 +11,7 @@ describe("Results store", function()
 				return root
 			end,
 			addonVersion = "v1.2.3",
-			print = function(t)
+			printLine = function(t)
 				printed[#printed + 1] = t
 			end,
 			maxNotes = 3,
@@ -55,7 +55,7 @@ describe("Results store", function()
 			addonVersion = function()
 				return "dynamic"
 			end,
-			print = function() end,
+			printLine = function() end,
 		})
 		s:Begin("S")
 		assert.equals("dynamic", root.S.addonVersion)
@@ -96,7 +96,7 @@ describe("Results store", function()
 			root = function()
 				return nil
 			end,
-			print = function(t)
+			printLine = function(t)
 				printed[#printed + 1] = t
 			end,
 		})
