@@ -1,6 +1,6 @@
 # LibGameTest-1.0
 
-An in-game test runner, a results store that survives a `/reload`, a wait-for-items helper and a stack of debug buttons for WoW addons. It lets an addon check itself on every game client and lets a tool outside the game read the outcome from the SavedVariables file.
+An in-game test runner, a results store that survives a `/reload` and keeps a short history, a results window, a wait-for-items helper and a stack of debug buttons for WoW addons. It lets an addon check itself on every game client and lets a tool outside the game read the outcome from the SavedVariables file.
 
 Works through LibStub. The runner and the results store are plain Lua and are covered by busted specs in `spec/`.
 
@@ -9,7 +9,8 @@ Works through LibStub. The runner and the results store are plain Lua and are co
 | Piece | What it does |
 | --- | --- |
 | `NewRunner(suiteName, opts)` | Sections, `assertEqual`, `runTestSafely`, and `displayResults`, which prints the dots and counts, hands the outcome to a recorder, then raises an error listing every failure. |
-| `NewResultsStore({ root, addonVersion })` | Keeps each suite's counts, failed assertions and diagnostic lines in a table that is saved with the addon, in the fixed shape below. |
+| `NewResultsStore({ root, addonVersion })` | Keeps each suite's counts, failed assertions and diagnostic lines in a table that is saved with the addon, in the fixed shape below, plus the last few runs of each suite. |
+| `NewResultsWindow(store, opts)` | A window that shows the store as text: pass/fail per suite, failures, notes and history. It redraws while a run records, so nothing waits for a `/reload`. **Select all** puts the text up for copying into a bug report. |
 | `WhenItemsLoaded(items, callback, opts)` | Waits until a list of items has loaded (or a timeout), plus a short pause for tooltips, then runs `callback(loaded, total)`. Items the client has never cached have no info or tooltip until they load. |
 | `NewDebugButtons(specs, opts)` | A stack of buttons in the middle of the screen that run your checks from a click, so nothing has to be typed into chat. **Reload UI** is always the last button. The buttons appear after a `/reload` and hide when the character moves. |
 
@@ -65,6 +66,13 @@ local buttons = LibGameTest:NewDebugButtons({
 })
 SLASH_MYADDONDEBUG1 = "/myaddondebug"
 SlashCmdList.MYADDONDEBUG = function() buttons:Toggle() end
+
+local window = LibGameTest:NewResultsWindow(store, {
+	title = "MyAddon tests",
+	run = { { "Smoke", function() MyAddon:SmokeTest() end } },
+})
+SLASH_MYADDONRESULTS1 = "/myaddonresults"
+SlashCmdList.MYADDONRESULTS = function() window:Toggle() end
 ```
 
 A check that needs real items waits for them first:
@@ -89,8 +97,21 @@ end)
 	addonVersion = "v1.2.3",
 	interface = 11509,
 	build = "70576",
+	timestamp = 1795858830,              -- seconds, for history pruning
+	history = { ... },                   -- earlier runs, newest first
 }
 ```
+
+`Begin` moves the previous run into `history`. Each history item has the same fields except `history`, and keeps only its first `historyNotes` note lines. `history` is absent until a suite has run twice.
+
+| Store option | Default | Effect |
+| --- | --- | --- |
+| `maxHistory` | `10` | Earlier runs kept per suite. `0` keeps none. |
+| `maxHistoryAge` | none | Seconds; earlier runs older than this are dropped on `Begin`. |
+| `historyNotes` | `20` | Note lines an earlier run keeps. |
+| `maxNotes` | `200` | Note lines the latest run keeps. |
+
+`store:Suites()`, `store:Get(suite)` and `store:Format(opts)` read the store; `Format` returns the text the window shows (`plain = true` strips color codes and links).
 
 A suite that only records notes has no `successes` or `failures`. The game writes SavedVariables only on `/reload` or logout, which is why the debug buttons end with **Reload UI**.
 

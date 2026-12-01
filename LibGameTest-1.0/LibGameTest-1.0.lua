@@ -1,6 +1,7 @@
 --- LibGameTest-1.0
---- An in-game test runner, a results store that survives a /reload, a wait-for-items helper
---- and a stack of debug buttons, for WoW addons that want to check themselves on every client.
+--- An in-game test runner, a results store that survives a /reload and keeps a short history,
+--- a results window, a wait-for-items helper and a stack of debug buttons, for WoW addons that
+--- want to check themselves on every client.
 ---
 --- The results store writes `testResults[suite]` in a fixed shape (see README) so a tool
 --- outside the game can read the SavedVariables file after a reload and report a pass/fail
@@ -11,7 +12,7 @@
 ---@class LibGameTest
 local lib
 
-local MAJOR, MINOR = "LibGameTest-1.0", 1
+local MAJOR, MINOR = "LibGameTest-1.0", 2
 if LibStub then
 	lib = LibStub:NewLibrary(MAJOR, MINOR)
 	if not lib then
@@ -155,10 +156,24 @@ end
 local Store = {}
 Store.__index = Store
 
+-- WoW provides `date` and `time`; plain Lua keeps them in `os`.
+local function formatDate(fmt)
+	local fn = date or (os and os.date)
+	return fn and fn(fmt) or ""
+end
+
+local function now()
+	local fn = time or (os and os.time)
+	return fn and fn() or nil
+end
+
 --- Create a store that keeps suite results in a table that is saved with the addon.
----@param opts {root: fun(): table?, addonVersion?: string|fun(): string, printLine?: fun(text: string), maxNotes?: number}
+---@param opts {root: fun(): table?, addonVersion?: string|fun(): string, printLine?: fun(text: string), maxNotes?: number, maxHistory?: number, maxHistoryAge?: number, historyNotes?: number}
 --- `root` returns the table the suites live in (for example `MyDB.global.testResults`),
 --- creating it when it does not exist yet, or nil while the saved variables are not ready.
+--- `maxHistory` (default 10, 0 turns history off) is how many earlier runs each suite keeps.
+--- `maxHistoryAge` (seconds, default none) also drops earlier runs older than that.
+--- `historyNotes` (default 20) is how many note lines an earlier run keeps.
 ---@return LibGameTestStore
 function lib:NewResultsStore(opts)
 	assert(type(opts) == "table" and type(opts.root) == "function", "NewResultsStore needs opts.root")
@@ -167,7 +182,46 @@ function lib:NewResultsStore(opts)
 	store.addonVersion = opts.addonVersion
 	store.printLine = opts.printLine or print
 	store.maxNotes = opts.maxNotes or 200
+	store.maxHistory = opts.maxHistory or 10
+	store.maxHistoryAge = opts.maxHistoryAge
+	store.historyNotes = opts.historyNotes or 20
+	store.listeners = {}
 	return store
+end
+
+-- A copy of a finished run for the history list: no nested history, notes trimmed.
+function Store:_archive(entry)
+	local item = {}
+	for k, v in pairs(entry) do
+		if k ~= "history" and k ~= "notes" then
+			item[k] = v
+		end
+	end
+	local notes = {}
+	for i = 1, math.min(#(entry.notes or {}), self.historyNotes) do
+		notes[i] = entry.notes[i]
+	end
+	item.notes = notes
+	return item
+end
+
+function Store:_prune(history)
+	local cutoff = self.maxHistoryAge and now()
+	cutoff = cutoff and (cutoff - self.maxHistoryAge)
+	local kept = {}
+	for _, item in ipairs(history) do
+		if #kept >= self.maxHistory then
+			break
+		end
+		if not (cutoff and item.timestamp and item.timestamp < cutoff) then
+			kept[#kept + 1] = item
+		end
+	end
+	return kept
+end
+
+local function hasResults(entry)
+	return entry.successes ~= nil or (entry.notes and #entry.notes > 0)
 end
 
 function Store:_entry(suite, reset)
@@ -175,7 +229,8 @@ function Store:_entry(suite, reset)
 	if not root then
 		return nil
 	end
-	if reset or not root[suite] then
+	local previous = root[suite]
+	if reset or not previous then
 		local version = self.addonVersion
 		if type(version) == "function" then
 			version = version()
@@ -185,23 +240,48 @@ function Store:_entry(suite, reset)
 			local _, b, _, i = GetBuildInfo()
 			build, interface = b, i
 		end
-		-- WoW provides `date`; plain Lua keeps it at os.date.
-		local formatDate = date or (os and os.date)
+		local history = {}
+		if previous then
+			if self.maxHistory > 0 and hasResults(previous) then
+				history[1] = self:_archive(previous)
+			end
+			for _, item in ipairs(previous.history or {}) do
+				history[#history + 1] = item
+			end
+		end
+		history = self:_prune(history)
 		root[suite] = {
-			time = formatDate and formatDate("%Y-%m-%d %H:%M:%S") or "",
+			time = formatDate("%Y-%m-%d %H:%M:%S"),
+			timestamp = now(),
 			addonVersion = version,
 			interface = interface,
 			build = build,
 			notes = {},
+			history = #history > 0 and history or nil,
 		}
 	end
 	return root[suite]
 end
 
---- Start a fresh record for a suite; call at the top of a run.
+function Store:_changed(suite)
+	for _, fn in ipairs(self.listeners) do
+		fn(suite)
+	end
+end
+
+--- Call `fn(suite)` after any change to the store, for example to redraw a window.
+---@param fn fun(suite: string)
+function Store:OnChange(fn)
+	self.listeners[#self.listeners + 1] = fn
+end
+
+--- Start a fresh record for a suite; call at the top of a run. The previous run moves to
+--- the suite's history.
 ---@param suite string
 function Store:Begin(suite)
-	self:_entry(suite, true)
+	if self:_entry(suite, true) then
+		self:_changed(suite)
+	end
 end
 
 --- Print a diagnostic line and keep it with the suite's results.
@@ -212,6 +292,7 @@ function Store:Note(suite, text)
 	local entry = self:_entry(suite)
 	if entry and #entry.notes < self.maxNotes then
 		entry.notes[#entry.notes + 1] = text
+		self:_changed(suite)
 	end
 end
 
@@ -235,6 +316,7 @@ function Store:Record(result)
 	entry.successes = result.successes
 	entry.failures = result.failures
 	entry.failed = result.failed
+	self:_changed(result.suite)
 end
 
 --- Runner options that record into this store.
@@ -249,6 +331,101 @@ function Store:RunnerOptions(extra)
 		self:Record(result)
 	end
 	return opts
+end
+
+--- The names of the suites in the store, sorted.
+---@return string[]
+function Store:Suites()
+	local root = self.rootFn()
+	local names = {}
+	for name, entry in pairs(root or {}) do
+		if type(name) == "string" and type(entry) == "table" then
+			names[#names + 1] = name
+		end
+	end
+	table.sort(names)
+	return names
+end
+
+--- The latest run of a suite, in the saved shape, or nil.
+---@param suite string
+---@return table?
+function Store:Get(suite)
+	local root = self.rootFn()
+	return root and root[suite] or nil
+end
+
+-- Strip color codes and turn links into their bracketed text.
+local function plain(text)
+	text = tostring(text)
+	text = text:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+	text = text:gsub("|H.-|h(.-)|h", "%1")
+	text = text:gsub("|T.-|t", ""):gsub("|A.-|a", "")
+	text = text:gsub("|n", "\n")
+	return text
+end
+
+local function runSummary(entry)
+	local counts
+	if entry.successes then
+		counts = entry.successes .. " passed, " .. (entry.failures or 0) .. " failed"
+	else
+		counts = #(entry.notes or {}) .. " notes"
+	end
+	local meta = {}
+	for _, key in ipairs({ "addonVersion", "interface", "build" }) do
+		if entry[key] ~= nil then
+			meta[#meta + 1] = tostring(entry[key])
+		end
+	end
+	return (entry.time or "?") .. "  " .. counts .. (#meta > 0 and ("  (" .. table.concat(meta, " / ") .. ")") or "")
+end
+
+--- The results as text, for a window or for pasting into a bug report.
+---@param opts? {suites?: string[], notes?: boolean, history?: boolean, plain?: boolean}
+--- `suites` defaults to every suite. `notes` (default true) and `history` (default true)
+--- choose the detail. `plain` strips color codes and links.
+---@return string
+function Store:Format(opts)
+	opts = opts or {}
+	local clean = opts.plain and plain or tostring
+	local lines = {}
+	local function add(text)
+		lines[#lines + 1] = clean(text)
+	end
+	local suites = opts.suites or self:Suites()
+	for i, suite in ipairs(suites) do
+		local entry = self:Get(suite)
+		if entry then
+			if i > 1 then
+				lines[#lines + 1] = ""
+			end
+			local mark = (entry.failures or 0) > 0 and "FAIL" or (entry.successes and "PASS" or "NOTES")
+			add("== " .. suite .. " [" .. mark .. "] ==")
+			add(runSummary(entry))
+			for _, line in ipairs(entry.failed or {}) do
+				add("  x " .. line)
+			end
+			if opts.notes ~= false then
+				for _, line in ipairs(entry.notes or {}) do
+					add("  " .. line)
+				end
+			end
+			if opts.history ~= false and entry.history and #entry.history > 0 then
+				add("  History:")
+				for _, item in ipairs(entry.history) do
+					add("    " .. runSummary(item))
+					for _, line in ipairs(item.failed or {}) do
+						add("      x " .. line)
+					end
+				end
+			end
+		end
+	end
+	if #lines == 0 then
+		return "No results yet."
+	end
+	return table.concat(lines, "\n")
 end
 
 -- ── Waiting for items ─────────────────────────────────────────────────────────
@@ -439,6 +616,184 @@ function Buttons:_listen()
 		end)
 	end
 	self.eventFrame = frame
+end
+
+-- ── Results window ────────────────────────────────────────────────────────────
+
+---@class LibGameTestWindow
+local Window = {}
+Window.__index = Window
+
+--- Create a window that shows a results store as text, so a run can be read without chat
+--- or a reload. The text sits in an edit box: click **Select all** and copy it into a bug
+--- report. The window redraws while a run records into the store.
+---@param store LibGameTestStore
+---@param opts? {title?: string, run?: {[1]: string, [2]: fun()}[], width?: number, height?: number, strata?: string, notes?: boolean, history?: boolean, createFrame?: function}
+--- `run` adds a button per suite (label and click handler) along the bottom.
+--- `notes` and `history` (default true) set the starting detail; buttons toggle them.
+---@return LibGameTestWindow
+function lib:NewResultsWindow(store, opts)
+	assert(type(store) == "table" and store.Format, "NewResultsWindow needs a results store")
+	opts = opts or {}
+	local window = setmetatable({}, Window)
+	window.store = store
+	window.createFrame = opts.createFrame or CreateFrame
+	window.opts = {
+		title = opts.title or "Test results",
+		run = opts.run or {},
+		width = opts.width or 560,
+		height = opts.height or 420,
+		strata = opts.strata or "DIALOG",
+	}
+	window.showNotes = opts.notes ~= false
+	window.showHistory = opts.history ~= false
+	store:OnChange(function()
+		window:_scheduleRefresh()
+	end)
+	return window
+end
+
+local BUTTON_HEIGHT, PAD = 22, 8
+
+function Window:_button(parent, label, width, onClick)
+	local button = self.createFrame("Button", nil, parent, "UIPanelButtonTemplate")
+	button:SetSize(width, BUTTON_HEIGHT)
+	button:SetText(label)
+	button:SetScript("OnClick", onClick)
+	return button
+end
+
+-- Lay buttons left to right from an anchor point at the bottom of the frame.
+local function row(buttons, frame, y)
+	for i, button in ipairs(buttons) do
+		if i == 1 then
+			button:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", PAD + 4, y)
+		else
+			button:SetPoint("LEFT", buttons[i - 1], "RIGHT", 4, 0)
+		end
+	end
+end
+
+function Window:_ensure()
+	if self.frame then
+		return
+	end
+	local o = self.opts
+	local frame = self.createFrame("Frame", nil, UIParent, "BasicFrameTemplateWithInset")
+	frame:SetSize(o.width, o.height)
+	frame:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
+	frame:SetFrameStrata(o.strata)
+	frame:SetMovable(true)
+	frame:EnableMouse(true)
+	frame:RegisterForDrag("LeftButton")
+	frame:SetScript("OnDragStart", frame.StartMoving)
+	frame:SetScript("OnDragStop", frame.StopMovingOrSizing)
+	if frame.TitleText then
+		frame.TitleText:SetText(o.title)
+	end
+	frame:Hide()
+	self.frame = frame
+
+	-- Controls: detail toggles and copy on one row, run buttons on the row below it.
+	self.notesButton = self:_button(frame, "", 100, function()
+		self.showNotes = not self.showNotes
+		self:Refresh()
+	end)
+	self.historyButton = self:_button(frame, "", 100, function()
+		self.showHistory = not self.showHistory
+		self:Refresh()
+	end)
+	local selectAll = self:_button(frame, "Select all", 90, function()
+		self.editBox:SetFocus()
+		self.editBox:HighlightText()
+	end)
+	local refresh = self:_button(frame, "Refresh", 80, function()
+		self:Refresh()
+	end)
+	local runButtons = {}
+	for _, spec in ipairs(o.run) do
+		runButtons[#runButtons + 1] = self:_button(frame, spec[1], 90, spec[2])
+	end
+	local bottom = PAD
+	if #runButtons > 0 then
+		row(runButtons, frame, bottom)
+		bottom = bottom + BUTTON_HEIGHT + 4
+	end
+	row({ self.notesButton, self.historyButton, selectAll, refresh }, frame, bottom)
+	bottom = bottom + BUTTON_HEIGHT + PAD
+	self.runButtons = runButtons
+
+	local scroll = self.createFrame("ScrollFrame", nil, frame, "UIPanelScrollFrameTemplate")
+	scroll:SetPoint("TOPLEFT", frame, "TOPLEFT", PAD + 4, -30)
+	scroll:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -30, bottom)
+
+	local editBox = self.createFrame("EditBox", nil, scroll)
+	editBox:SetMultiLine(true)
+	editBox:SetAutoFocus(false)
+	editBox:SetFontObject(ChatFontNormal)
+	editBox:SetWidth(o.width - 50)
+	-- Read-only: typing puts the text back.
+	editBox:SetScript("OnTextChanged", function(box, userInput)
+		if userInput then
+			box:SetText(self.text or "")
+		end
+	end)
+	editBox:SetScript("OnEscapePressed", function(box)
+		box:ClearFocus()
+	end)
+	scroll:SetScrollChild(editBox)
+	self.scroll, self.editBox = scroll, editBox
+end
+
+--- Redraw the text from the store.
+function Window:Refresh()
+	self:_ensure()
+	self.pending = false
+	self.notesButton:SetText(self.showNotes and "Hide notes" or "Show notes")
+	self.historyButton:SetText(self.showHistory and "Hide history" or "Show history")
+	self.text = self.store:Format({ notes = self.showNotes, history = self.showHistory, plain = true })
+	self.editBox:SetText(self.text)
+end
+
+-- Many notes can land in one frame during a run; redraw once after them.
+function Window:_scheduleRefresh()
+	if not self:IsShown() or self.pending then
+		return
+	end
+	if C_Timer and C_Timer.After then
+		self.pending = true
+		C_Timer.After(0, function()
+			if self:IsShown() then
+				self:Refresh()
+			end
+			self.pending = false
+		end)
+	else
+		self:Refresh()
+	end
+end
+
+function Window:Show()
+	self:Refresh()
+	self.frame:Show()
+end
+
+function Window:Hide()
+	if self.frame then
+		self.frame:Hide()
+	end
+end
+
+function Window:IsShown()
+	return self.frame ~= nil and self.frame:IsShown()
+end
+
+function Window:Toggle()
+	if self:IsShown() then
+		self:Hide()
+	else
+		self:Show()
+	end
 end
 
 return lib
