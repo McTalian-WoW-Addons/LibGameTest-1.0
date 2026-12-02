@@ -190,10 +190,26 @@ describe("Results store", function()
 			assert.is_nil(root.Smoke.history[1].history)
 		end)
 
-		it("does not archive an empty run", function()
-			store:Begin("Smoke")
+		it("does not archive an entry with nothing in it", function()
+			root.Smoke = { time = "t", notes = {} }
 			store:Begin("Smoke")
 			assert.is_nil(root.Smoke.history)
+		end)
+
+		it("archives a run that never recorded, still marked running", function()
+			store:Begin("Smoke")
+			store:Begin("Smoke")
+			assert.is_true(root.Smoke.history[1].running)
+		end)
+
+		it("history items drop the case list and keep how many cases there were", function()
+			store:Begin("Smoke")
+			store:Case("Smoke", { name = "a", ok = true })
+			store:Case("Smoke", { name = "b", ok = false, detail = "d" })
+			store:Begin("Smoke")
+			assert.is_nil(root.Smoke.history[1].cases)
+			assert.equals(2, root.Smoke.history[1].caseCount)
+			assert.equals(2, store:Expected("Smoke"))
 		end)
 
 		it("keeps at most maxHistory earlier runs", function()
@@ -290,6 +306,93 @@ describe("Results store", function()
 			store:Note("S", "n")
 			store:Record({ suite = "S", successes = 1, failures = 0, failed = {} })
 			assert.same({ "S", "S", "S" }, seen)
+		end)
+	end)
+
+	describe("cases and run state", function()
+		local runner
+
+		before_each(function()
+			runner = lib:NewRunner(
+				"Smoke",
+				store:RunnerOptions({ printHeader = function() end, printLine = function() end, raiseError = function() end })
+			)
+		end)
+
+		it("a runner wired by RunnerOptions keeps each assertion in order with its section", function()
+			store:Begin("Smoke")
+			runner:section("Globals")
+			runner:assertEqual(1, 1, "one")
+			runner:section("Items")
+			runner:assertEqual("a", "b", "name")
+			assert.same({
+				{ section = "Globals", name = "one", ok = true },
+				{ section = "Items", name = "name", ok = false, detail = "expected b, got a" },
+			}, root.Smoke.cases)
+		end)
+
+		it("a repeated assertion name replaces the earlier case", function()
+			store:Begin("Smoke")
+			runner:assertEqual(1, 2, "same")
+			runner:assertEqual(1, 1, "same")
+			assert.equals(1, #root.Smoke.cases)
+			assert.is_true(root.Smoke.cases[1].ok)
+		end)
+
+		it("Begin clears the cases of the previous run", function()
+			store:Begin("Smoke")
+			runner:assertEqual(1, 1, "one")
+			store:Begin("Smoke")
+			assert.same({}, root.Smoke.cases)
+			runner:assertEqual(1, 1, "one")
+			assert.equals(1, #root.Smoke.cases)
+		end)
+
+		it("keeps at most maxCases cases", function()
+			local s = lib:NewResultsStore({
+				root = function()
+					return root
+				end,
+				printLine = function() end,
+				maxCases = 2,
+			})
+			for i = 1, 4 do
+				s:Case("S", { name = "c" .. i, ok = true })
+			end
+			assert.equals(2, #root.S.cases)
+		end)
+
+		it("Begin marks the suite running and Record clears it", function()
+			store:Begin("Smoke")
+			assert.is_true(root.Smoke.running)
+			assert.is_true(store:IsRunning("Smoke"))
+			runner:assertEqual(1, 1, "one")
+			runner:displayResults()
+			assert.is_nil(root.Smoke.running)
+			assert.is_false(store:IsRunning("Smoke"))
+		end)
+
+		it("a store made after a reload does not think an unfinished run is still going", function()
+			store:Begin("Smoke")
+			local reloaded = lib:NewResultsStore({
+				root = function()
+					return root
+				end,
+			})
+			assert.is_false(reloaded:IsRunning("Smoke"))
+			assert.matches("[DID NOT FINISH]", reloaded:Format(), 1, true)
+		end)
+
+		it("OnChange passes the kind of change", function()
+			local kinds = {}
+			store:OnChange(function(_, kind)
+				kinds[#kinds + 1] = kind
+			end)
+			store:Begin("Smoke")
+			runner:assertEqual(1, 1, "one")
+			store:Note("Smoke", "n")
+			runner:displayResults()
+			assert.same({ "begin", "case", "note", "record" }, kinds)
 		end)
 	end)
 

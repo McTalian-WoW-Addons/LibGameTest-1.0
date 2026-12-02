@@ -10,7 +10,7 @@ Works through LibStub. The runner and the results store are plain Lua and are co
 | --- | --- |
 | `NewRunner(suiteName, opts)` | Sections, `assertEqual`, `runTestSafely`, and `displayResults`, which prints the dots and counts, hands the outcome to a recorder, then raises an error listing every failure. |
 | `NewResultsStore({ root, addonVersion })` | Keeps each suite's counts, failed assertions and diagnostic lines in a table that is saved with the addon, in the fixed shape below, plus the last few runs of each suite. |
-| `NewResultsWindow(store, opts)` | A window that shows the store as text: pass/fail per suite, failures, notes and history. It redraws while a run records, so nothing waits for a `/reload`. **Select all** puts the text up for copying into a bug report. |
+| `NewResultsWindow(store, opts)` | A window with a list of suites (pass/fail marker and counts) and the selected suite's assertions grouped by section, with failure details, notes and earlier runs. It updates during a run, follows the suite that started, and shows a progress bar against the previous run's assertion count. **Run** runs the selected suite; **Copy text** shows the results as plain text for a bug report. |
 | `WhenItemsLoaded(items, callback, opts)` | Waits until a list of items has loaded (or a timeout), plus a short pause for tooltips, then runs `callback(loaded, total)`. Items the client has never cached have no info or tooltip until they load. |
 | `NewDebugButtons(specs, opts)` | A stack of buttons in the middle of the screen that run your checks from a click, so nothing has to be typed into chat. **Reload UI** is always the last button. The buttons appear after a `/reload` and hide when the character moves. |
 
@@ -69,7 +69,7 @@ SlashCmdList.MYADDONDEBUG = function() buttons:Toggle() end
 
 local window = LibGameTest:NewResultsWindow(store, {
 	title = "MyAddon tests",
-	run = { { "Smoke", function() MyAddon:SmokeTest() end } },
+	run = { ["Smoke Test"] = function() MyAddon:SmokeTest() end },
 })
 SLASH_MYADDONRESULTS1 = "/myaddonresults"
 SlashCmdList.MYADDONRESULTS = function() window:Toggle() end
@@ -93,6 +93,11 @@ end)
 	failures = 0,
 	failed = { "name: expected X, got Y" },
 	notes = { "a diagnostic line" },     -- from Note / Emitter
+	cases = {                            -- every assertion, in run order
+		{ section = "Globals", name = "C_Item.GetItemInfo exists", ok = true },
+		{ section = "Items", name = "name", ok = false, detail = "expected X, got Y" },
+	},
+	running = true,                      -- from Begin until Record; left set if the run stopped
 	time = "2026-11-28 09:40:30",
 	addonVersion = "v1.2.3",
 	interface = 11509,
@@ -102,7 +107,7 @@ end)
 }
 ```
 
-`Begin` moves the previous run into `history`. Each history item has the same fields except `history`, and keeps only its first `historyNotes` note lines. `history` is absent until a suite has run twice.
+`Begin` moves the previous run into `history`. Each history item has the same fields except `history` and `cases` (it keeps `caseCount`), and keeps only its first `historyNotes` note lines. `history` is absent until a suite has run twice.
 
 | Store option | Default | Effect |
 | --- | --- | --- |
@@ -110,8 +115,9 @@ end)
 | `maxHistoryAge` | none | Seconds; earlier runs older than this are dropped on `Begin`. |
 | `historyNotes` | `20` | Note lines an earlier run keeps. |
 | `maxNotes` | `200` | Note lines the latest run keeps. |
+| `maxCases` | `500` | Assertions the latest run lists in `cases`. |
 
-`store:Suites()`, `store:Get(suite)` and `store:Format(opts)` read the store; `Format` returns the text the window shows (`plain = true` strips color codes and links).
+A runner made with `store:RunnerOptions()` fills `cases` as it goes. `store:Suites()`, `store:Get(suite)`, `store:IsRunning(suite)`, `store:Expected(suite)` and `store:Format(opts)` read the store; `Format` returns the text the window shows (`plain = true` strips color codes and links).
 
 A suite that only records notes has no `successes` or `failures`. The game writes SavedVariables only on `/reload` or logout, which is why the debug buttons end with **Reload UI**.
 
