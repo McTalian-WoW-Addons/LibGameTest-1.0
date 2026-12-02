@@ -1,6 +1,7 @@
 --- LibGameTest-1.0
---- An in-game test runner, a results store that survives a /reload, a wait-for-items helper
---- and a stack of debug buttons, for WoW addons that want to check themselves on every client.
+--- An in-game test runner, a results store that survives a /reload and keeps a short history,
+--- a results window, a wait-for-items helper and a stack of debug buttons, for WoW addons that
+--- want to check themselves on every client.
 ---
 --- The results store writes `testResults[suite]` in a fixed shape (see README) so a tool
 --- outside the game can read the SavedVariables file after a reload and report a pass/fail
@@ -11,7 +12,7 @@
 ---@class LibGameTest
 local lib
 
-local MAJOR, MINOR = "LibGameTest-1.0", 1
+local MAJOR, MINOR = "LibGameTest-1.0", 2
 if LibStub then
 	lib = LibStub:NewLibrary(MAJOR, MINOR)
 	if not lib then
@@ -36,6 +37,21 @@ lib.MAJOR, lib.MINOR = MAJOR, MINOR
 local Runner = {}
 Runner.__index = Runner
 
+local function describeFailure(data)
+	return "expected "
+		.. tostring(data.expected)
+		.. ", got "
+		.. tostring(data.actual)
+		.. (data.err and (" (" .. tostring(data.err) .. ")") or "")
+end
+
+---@class LibGameTestCase
+---@field suite string
+---@field section string?
+---@field name string
+---@field ok boolean
+---@field detail string? "expected X, got Y (error)" when the assertion failed
+
 ---@class LibGameTestResult
 ---@field suite string
 ---@field successes number
@@ -44,7 +60,8 @@ Runner.__index = Runner
 
 --- Create a runner for one suite.
 ---@param suiteName string e.g. "Smoke Test"
----@param opts? {printHeader: fun(msg: string), printLine: fun(msg: string), raiseError: fun(msg: string), record: fun(result: LibGameTestResult)}
+---@param opts? {printHeader: fun(msg: string), printLine: fun(msg: string), raiseError: fun(msg: string), record: fun(result: LibGameTestResult), onCase: fun(case: LibGameTestCase)}
+--- `onCase` runs after every assertion, so a store or window can show a run as it goes.
 ---@return LibGameTestRunner
 function lib:NewRunner(suiteName, opts)
 	opts = opts or {}
@@ -54,6 +71,7 @@ function lib:NewRunner(suiteName, opts)
 	runner.printLine = opts.printLine or print
 	runner.raiseError = opts.raiseError or error
 	runner.record = opts.record
+	runner.onCase = opts.onCase
 	runner:reset()
 	return runner
 end
@@ -91,6 +109,15 @@ function Runner:assertEqual(actual, expected, testName, err)
 		self.dotSummary = self.dotSummary .. "|cffff0000x|r"
 		self.failureCount = self.failureCount + 1
 	end
+	if self.onCase then
+		self.onCase({
+			suite = self.suiteName,
+			section = self.currentSection,
+			name = testName,
+			ok = passed,
+			detail = not passed and describeFailure(self.tests[testName]) or nil,
+		})
+	end
 end
 
 --- Run a function inside pcall and record pass/fail; extra arguments go to the function.
@@ -121,12 +148,7 @@ function Runner:displayResults()
 	local failed = {}
 	for testName, data in pairs(self.tests) do
 		if not data.result then
-			failed[#failed + 1] = testName
-				.. ": expected "
-				.. tostring(data.expected)
-				.. ", got "
-				.. tostring(data.actual)
-				.. (data.err and (" (" .. tostring(data.err) .. ")") or "")
+			failed[#failed + 1] = testName .. ": " .. describeFailure(data)
 		end
 	end
 	table.sort(failed)
@@ -155,10 +177,25 @@ end
 local Store = {}
 Store.__index = Store
 
+-- WoW provides `date` and `time`; plain Lua keeps them in `os`.
+local function formatDate(fmt)
+	local fn = date or (os and os.date)
+	return fn and fn(fmt) or ""
+end
+
+local function now()
+	local fn = time or (os and os.time)
+	return fn and fn() or nil
+end
+
 --- Create a store that keeps suite results in a table that is saved with the addon.
----@param opts {root: fun(): table?, addonVersion?: string|fun(): string, printLine?: fun(text: string), maxNotes?: number}
+---@param opts {root: fun(): table?, addonVersion?: string|fun(): string, printLine?: fun(text: string), maxNotes?: number, maxCases?: number, maxHistory?: number, maxHistoryAge?: number, historyNotes?: number}
 --- `root` returns the table the suites live in (for example `MyDB.global.testResults`),
 --- creating it when it does not exist yet, or nil while the saved variables are not ready.
+--- `maxHistory` (default 10, 0 turns history off) is how many earlier runs each suite keeps.
+--- `maxHistoryAge` (seconds, default none) also drops earlier runs older than that.
+--- `historyNotes` (default 20) is how many note lines an earlier run keeps.
+--- `maxCases` (default 500) is how many assertions the latest run lists one by one.
 ---@return LibGameTestStore
 function lib:NewResultsStore(opts)
 	assert(type(opts) == "table" and type(opts.root) == "function", "NewResultsStore needs opts.root")
@@ -167,7 +204,53 @@ function lib:NewResultsStore(opts)
 	store.addonVersion = opts.addonVersion
 	store.printLine = opts.printLine or print
 	store.maxNotes = opts.maxNotes or 200
+	store.maxHistory = opts.maxHistory or 10
+	store.maxHistoryAge = opts.maxHistoryAge
+	store.historyNotes = opts.historyNotes or 20
+	store.maxCases = opts.maxCases or 500
+	store.listeners = {}
+	store.live = {}
+	store.caseIndex = {}
 	return store
+end
+
+-- A copy of a finished run for the history list: no nested history or case list, notes
+-- trimmed. `caseCount` stays so the next run can show its progress.
+function Store:_archive(entry)
+	local item = { caseCount = entry.cases and #entry.cases or entry.caseCount }
+	for k, v in pairs(entry) do
+		if k ~= "history" and k ~= "notes" and k ~= "cases" then
+			item[k] = v
+		end
+	end
+	local notes = {}
+	for i = 1, math.min(#(entry.notes or {}), self.historyNotes) do
+		notes[i] = entry.notes[i]
+	end
+	item.notes = notes
+	return item
+end
+
+function Store:_prune(history)
+	local cutoff = self.maxHistoryAge and now()
+	cutoff = cutoff and (cutoff - self.maxHistoryAge)
+	local kept = {}
+	for _, item in ipairs(history) do
+		if #kept >= self.maxHistory then
+			break
+		end
+		if not (cutoff and item.timestamp and item.timestamp < cutoff) then
+			kept[#kept + 1] = item
+		end
+	end
+	return kept
+end
+
+local function hasResults(entry)
+	return entry.successes ~= nil
+		or entry.running
+		or (entry.notes and #entry.notes > 0)
+		or (entry.cases and #entry.cases > 0)
 end
 
 function Store:_entry(suite, reset)
@@ -175,7 +258,8 @@ function Store:_entry(suite, reset)
 	if not root then
 		return nil
 	end
-	if reset or not root[suite] then
+	local previous = root[suite]
+	if reset or not previous then
 		local version = self.addonVersion
 		if type(version) == "function" then
 			version = version()
@@ -185,23 +269,120 @@ function Store:_entry(suite, reset)
 			local _, b, _, i = GetBuildInfo()
 			build, interface = b, i
 		end
-		-- WoW provides `date`; plain Lua keeps it at os.date.
-		local formatDate = date or (os and os.date)
+		local history = {}
+		if previous then
+			if self.maxHistory > 0 and hasResults(previous) then
+				history[1] = self:_archive(previous)
+			end
+			for _, item in ipairs(previous.history or {}) do
+				history[#history + 1] = item
+			end
+		end
+		history = self:_prune(history)
 		root[suite] = {
-			time = formatDate and formatDate("%Y-%m-%d %H:%M:%S") or "",
+			time = formatDate("%Y-%m-%d %H:%M:%S"),
+			timestamp = now(),
 			addonVersion = version,
 			interface = interface,
 			build = build,
 			notes = {},
+			cases = {},
+			history = #history > 0 and history or nil,
 		}
 	end
 	return root[suite]
 end
 
---- Start a fresh record for a suite; call at the top of a run.
+function Store:_changed(suite, kind)
+	for _, fn in ipairs(self.listeners) do
+		fn(suite, kind)
+	end
+end
+
+--- Call `fn(suite, kind)` after any change to the store, for example to redraw a window.
+--- `kind` is "begin", "note", "case" or "record".
+---@param fn fun(suite: string, kind: string)
+function Store:OnChange(fn)
+	self.listeners[#self.listeners + 1] = fn
+end
+
+--- Start a fresh record for a suite; call at the top of a run. The previous run moves to
+--- the suite's history. The suite counts as running until `Record` or `Finish`.
 ---@param suite string
-function Store:Begin(suite)
-	self:_entry(suite, true)
+---@param opts? {notesOnly?: boolean}
+--- `notesOnly` starts a suite that only records notes and ends with no call: it never
+--- counts as running.
+function Store:Begin(suite, opts)
+	local entry = self:_entry(suite, true)
+	if entry then
+		if not (opts and opts.notesOnly) then
+			-- Cleared by Record or Finish. Still set after a reload means the run stopped
+			-- part way.
+			entry.running = true
+			self.live[suite] = true
+		end
+		self:_changed(suite, "begin")
+	end
+end
+
+--- End a suite's run without counts, for a suite that only records notes and finishes
+--- later than `Begin` (for example after a timer). A runner's suite ends with `Record`.
+---@param suite string
+function Store:Finish(suite)
+	local root = self.rootFn()
+	local entry = root and root[suite]
+	self.live[suite] = nil
+	if entry then
+		entry.running = nil
+		self:_changed(suite, "record")
+	end
+end
+
+--- Whether a suite's run started in this session and has not recorded yet.
+---@param suite string
+---@return boolean
+function Store:IsRunning(suite)
+	return self.live[suite] == true
+end
+
+--- Keep one assertion with the suite's latest run. Wired up by RunnerOptions; a later
+--- assertion with the same name replaces the earlier one.
+---@param suite string
+---@param case LibGameTestCase
+function Store:Case(suite, case)
+	local entry = self:_entry(suite)
+	if not entry then
+		return
+	end
+	entry.cases = entry.cases or {}
+	local index = self.caseIndex[suite]
+	if not index or index.cases ~= entry.cases then
+		index = { cases = entry.cases, byName = {} }
+		for i, c in ipairs(entry.cases) do
+			index.byName[c.name] = i
+		end
+		self.caseIndex[suite] = index
+	end
+	local i = index.byName[case.name]
+	if not i then
+		if #entry.cases >= self.maxCases then
+			return
+		end
+		i = #entry.cases + 1
+		index.byName[case.name] = i
+	end
+	entry.cases[i] = { section = case.section, name = case.name, ok = case.ok, detail = case.detail }
+	self:_changed(suite, "case")
+end
+
+--- How many assertions the suite's previous run had, or nil; the window uses it as the
+--- expected total while a run is going.
+---@param suite string
+---@return number?
+function Store:Expected(suite)
+	local entry = self:Get(suite)
+	local last = entry and entry.history and entry.history[1]
+	return last and last.caseCount or nil
 end
 
 --- Print a diagnostic line and keep it with the suite's results.
@@ -212,6 +393,7 @@ function Store:Note(suite, text)
 	local entry = self:_entry(suite)
 	if entry and #entry.notes < self.maxNotes then
 		entry.notes[#entry.notes + 1] = text
+		self:_changed(suite, "note")
 	end
 end
 
@@ -235,20 +417,132 @@ function Store:Record(result)
 	entry.successes = result.successes
 	entry.failures = result.failures
 	entry.failed = result.failed
+	entry.running = nil
+	self.live[result.suite] = nil
+	self:_changed(result.suite, "record")
 end
 
 --- Runner options that record into this store.
----@param extra? table other runner options (printHeader, printLine, raiseError)
+--- A `record` or `onCase` in `extra` still runs, after the store's.
+---@param extra? table other runner options (printHeader, printLine, raiseError, record, onCase)
 ---@return table
 function Store:RunnerOptions(extra)
 	local opts = {}
 	for k, v in pairs(extra or {}) do
 		opts[k] = v
 	end
+	local record, onCase = opts.record, opts.onCase
 	opts.record = function(result)
 		self:Record(result)
+		if record then
+			record(result)
+		end
+	end
+	opts.onCase = function(case)
+		self:Case(case.suite, case)
+		if onCase then
+			onCase(case)
+		end
 	end
 	return opts
+end
+
+--- The names of the suites in the store, sorted.
+---@return string[]
+function Store:Suites()
+	local root = self.rootFn()
+	local names = {}
+	for name, entry in pairs(root or {}) do
+		if type(name) == "string" and type(entry) == "table" then
+			names[#names + 1] = name
+		end
+	end
+	table.sort(names)
+	return names
+end
+
+--- The latest run of a suite, in the saved shape, or nil.
+---@param suite string
+---@return table?
+function Store:Get(suite)
+	local root = self.rootFn()
+	return root and root[suite] or nil
+end
+
+-- Strip color codes and turn links into their bracketed text.
+local function plain(text)
+	text = tostring(text)
+	text = text:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+	text = text:gsub("|H.-|h(.-)|h", "%1")
+	text = text:gsub("|T.-|t", ""):gsub("|A.-|a", "")
+	text = text:gsub("|n", "\n")
+	return text
+end
+
+local function runSummary(entry)
+	local counts
+	if entry.successes then
+		counts = entry.successes .. " passed, " .. (entry.failures or 0) .. " failed"
+	else
+		counts = #(entry.notes or {}) .. " notes"
+	end
+	local meta = {}
+	for _, key in ipairs({ "addonVersion", "interface", "build" }) do
+		if entry[key] ~= nil then
+			meta[#meta + 1] = tostring(entry[key])
+		end
+	end
+	return (entry.time or "?") .. "  " .. counts .. (#meta > 0 and ("  (" .. table.concat(meta, " / ") .. ")") or "")
+end
+
+--- The results as text, for a window or for pasting into a bug report.
+---@param opts? {suites?: string[], notes?: boolean, history?: boolean, plain?: boolean}
+--- `suites` defaults to every suite. `notes` (default true) and `history` (default true)
+--- choose the detail. `plain` strips color codes and links.
+---@return string
+function Store:Format(opts)
+	opts = opts or {}
+	local clean = opts.plain and plain or tostring
+	local lines = {}
+	local function add(text)
+		lines[#lines + 1] = clean(text)
+	end
+	local suites = opts.suites or self:Suites()
+	for i, suite in ipairs(suites) do
+		local entry = self:Get(suite)
+		if entry then
+			if i > 1 then
+				lines[#lines + 1] = ""
+			end
+			local mark = (entry.failures or 0) > 0 and "FAIL" or (entry.successes and "PASS" or "NOTES")
+			if entry.running then
+				mark = self:IsRunning(suite) and "RUNNING" or "DID NOT FINISH"
+			end
+			add("== " .. suite .. " [" .. mark .. "] ==")
+			add(runSummary(entry))
+			for _, line in ipairs(entry.failed or {}) do
+				add("  x " .. line)
+			end
+			if opts.notes ~= false then
+				for _, line in ipairs(entry.notes or {}) do
+					add("  " .. line)
+				end
+			end
+			if opts.history ~= false and entry.history and #entry.history > 0 then
+				add("  History:")
+				for _, item in ipairs(entry.history) do
+					add("    " .. runSummary(item))
+					for _, line in ipairs(item.failed or {}) do
+						add("      x " .. line)
+					end
+				end
+			end
+		end
+	end
+	if #lines == 0 then
+		return "No results yet."
+	end
+	return table.concat(lines, "\n")
 end
 
 -- ── Waiting for items ─────────────────────────────────────────────────────────
@@ -439,6 +733,565 @@ function Buttons:_listen()
 		end)
 	end
 	self.eventFrame = frame
+end
+
+-- ── Results window ────────────────────────────────────────────────────────────
+
+---@class LibGameTestWindow
+local Window = {}
+Window.__index = Window
+
+local ICON = {
+	pass = "|TInterface\\RaidFrame\\ReadyCheck-Ready:14:14|t",
+	fail = "|TInterface\\RaidFrame\\ReadyCheck-NotReady:14:14|t",
+	running = "|TInterface\\RaidFrame\\ReadyCheck-Waiting:14:14|t",
+}
+local GREEN, RED, GREY, YELLOW = "|cff33ff33", "|cffff4040", "|cff9d9d9d", "|cffffd100"
+local STATUS_TEXT = {
+	pass = GREEN .. "Passed|r",
+	fail = RED .. "Failed|r",
+	running = YELLOW .. "Running|r",
+	unfinished = RED .. "Did not finish|r",
+	notes = GREY .. "Notes only|r",
+	none = GREY .. "Not run|r",
+}
+local STATUS_ICON = {
+	pass = ICON.pass,
+	fail = ICON.fail,
+	running = ICON.running,
+	unfinished = ICON.fail,
+	notes = GREY .. "-|r",
+	none = GREY .. "-|r",
+}
+
+local LIST_WIDTH, ROW_HEIGHT, BUTTON_HEIGHT, PAD = 200, 16, 22, 8
+
+local function suiteStatus(store, suite, entry)
+	if store:IsRunning(suite) then
+		return "running"
+	elseif not entry then
+		return "none"
+	elseif entry.running then
+		return "unfinished"
+	elseif (entry.failures or 0) > 0 then
+		return "fail"
+	elseif entry.successes then
+		return "pass"
+	end
+	return "notes"
+end
+
+-- Pass and fail counts: from the cases while a run is going, else the recorded counts.
+local function counts(entry)
+	if not entry then
+		return nil
+	end
+	if entry.successes and not entry.running then
+		return entry.successes, entry.failures or 0
+	end
+	if entry.cases and #entry.cases > 0 then
+		local ok, bad = 0, 0
+		for _, c in ipairs(entry.cases) do
+			if c.ok then
+				ok = ok + 1
+			else
+				bad = bad + 1
+			end
+		end
+		return ok, bad
+	end
+	return entry.successes, entry.failures
+end
+
+local function countText(ok, bad)
+	if not ok then
+		return ""
+	end
+	return GREEN .. ok .. "|r" .. (bad and bad > 0 and (" / " .. RED .. bad .. "|r") or "")
+end
+
+--- Create a window that shows a results store: a list of suites with pass/fail markers, and
+--- the selected suite's assertions grouped by section, with failure details, notes and
+--- earlier runs. It redraws as a run records, follows the suite that started last, and
+--- shows progress against the previous run's assertion count. **Copy text** swaps in the
+--- results as plain text for a bug report.
+---@param store LibGameTestStore
+---@param opts? {title?: string, run?: table<string, fun()|string>, width?: number, height?: number, strata?: string, followRuns?: boolean, createFrame?: function}
+--- `run` maps a suite name to a function that runs it, or to the name of another suite
+--- whose run also produces it (`["Smoke Test: Items"] = "Smoke Test"`); the **Run**
+--- button calls the selected suite's. Suites in `run` are listed before they have results.
+--- `followRuns` (default true) selects a suite when its run begins.
+---@return LibGameTestWindow
+function lib:NewResultsWindow(store, opts)
+	assert(type(store) == "table" and store.Format, "NewResultsWindow needs a results store")
+	opts = opts or {}
+	local window = setmetatable({}, Window)
+	window.store = store
+	window.createFrame = opts.createFrame or CreateFrame
+	window.opts = {
+		title = opts.title or "Test results",
+		run = opts.run or {},
+		width = opts.width or 760,
+		height = opts.height or 480,
+		strata = opts.strata or "DIALOG",
+	}
+	window.followRuns = opts.followRuns ~= false
+	window.expanded = {}
+	window.copyMode = false
+	store:OnChange(function(suite, kind)
+		if kind == "begin" and window.followRuns then
+			window.selected = suite
+		end
+		window:_scheduleRefresh()
+	end)
+	return window
+end
+
+function Window:_button(parent, label, width, onClick)
+	local button = self.createFrame("Button", nil, parent, "UIPanelButtonTemplate")
+	button:SetSize(width, BUTTON_HEIGHT)
+	button:SetText(label)
+	button:SetScript("OnClick", onClick)
+	return button
+end
+
+function Window:_scroll(parent)
+	local scroll = self.createFrame("ScrollFrame", nil, parent, "UIPanelScrollFrameTemplate")
+	local content = self.createFrame("Frame", nil, scroll)
+	content:SetSize(1, 1)
+	scroll:SetScrollChild(content)
+	return scroll, content
+end
+
+function Window:_ensure()
+	if self.frame then
+		return
+	end
+	local o = self.opts
+	local frame = self.createFrame("Frame", nil, UIParent, "BasicFrameTemplateWithInset")
+	frame:SetSize(o.width, o.height)
+	frame:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
+	frame:SetFrameStrata(o.strata)
+	frame:SetMovable(true)
+	frame:EnableMouse(true)
+	frame:RegisterForDrag("LeftButton")
+	frame:SetScript("OnDragStart", frame.StartMoving)
+	frame:SetScript("OnDragStop", frame.StopMovingOrSizing)
+	if frame.TitleText then
+		frame.TitleText:SetText(o.title)
+	end
+	frame:Hide()
+	self.frame = frame
+
+	local bottom = PAD + BUTTON_HEIGHT + PAD
+
+	-- Left: suites.
+	self.listScroll, self.listContent = self:_scroll(frame)
+	self.listScroll:SetPoint("TOPLEFT", frame, "TOPLEFT", PAD + 4, -30)
+	self.listScroll:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", PAD + 4, bottom)
+	self.listScroll:SetWidth(LIST_WIDTH)
+	self.listContent:SetWidth(LIST_WIDTH)
+	self.listRows = {}
+
+	-- Right: the selected suite's header, progress bar and details.
+	local left = PAD + 4 + LIST_WIDTH + 30
+	self.detailWidth = o.width - left - 34
+	local header = frame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+	header:SetPoint("TOPLEFT", frame, "TOPLEFT", left, -32)
+	header:SetWidth(self.detailWidth)
+	header:SetJustifyH("LEFT")
+	self.header = header
+	local sub = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	sub:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, -4)
+	sub:SetWidth(self.detailWidth)
+	sub:SetJustifyH("LEFT")
+	self.subHeader = sub
+
+	local bar = self.createFrame("StatusBar", nil, frame)
+	bar:SetPoint("TOPLEFT", sub, "BOTTOMLEFT", 0, -6)
+	bar:SetSize(self.detailWidth, 12)
+	bar:SetStatusBarTexture("Interface\\TargetingFrame\\UI-StatusBar")
+	bar:SetStatusBarColor(0.2, 0.8, 0.2)
+	local barText = bar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+	barText:SetPoint("CENTER", bar, "CENTER", 0, 0)
+	bar.text = barText
+	bar:Hide()
+	self.bar = bar
+
+	self.detailScroll, self.detailContent = self:_scroll(frame)
+	self.detailScroll:SetPoint("TOPLEFT", frame, "TOPLEFT", left, -78)
+	self.detailScroll:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -30, bottom)
+	self.detailContent:SetWidth(self.detailWidth)
+	self.detailRows = {}
+
+	-- Copy mode: the same area holds a read-only edit box with the results as text.
+	local copyScroll = self.createFrame("ScrollFrame", nil, frame, "UIPanelScrollFrameTemplate")
+	copyScroll:SetPoint("TOPLEFT", frame, "TOPLEFT", left, -32)
+	copyScroll:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -30, bottom)
+	local editBox = self.createFrame("EditBox", nil, copyScroll)
+	editBox:SetMultiLine(true)
+	editBox:SetAutoFocus(false)
+	editBox:SetFontObject(ChatFontNormal)
+	editBox:SetWidth(self.detailWidth)
+	editBox:SetScript("OnTextChanged", function(box, userInput)
+		if userInput then
+			box:SetText(self.copyText or "")
+		end
+	end)
+	editBox:SetScript("OnEscapePressed", function(box)
+		box:ClearFocus()
+	end)
+	copyScroll:SetScrollChild(editBox)
+	copyScroll:Hide()
+	self.copyScroll, self.editBox = copyScroll, editBox
+
+	-- Bottom row.
+	self.runButton = self:_button(frame, "Run", 90, function()
+		local fn = self:_runFor(self.selected)
+		if fn then
+			fn()
+		end
+	end)
+	self.copyButton = self:_button(frame, "Copy text", 110, function()
+		self.copyMode = not self.copyMode
+		self:Refresh()
+		if self.copyMode then
+			self.editBox:SetFocus()
+			self.editBox:HighlightText()
+		end
+	end)
+	self.runButton:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", PAD + 4, PAD)
+	self.copyButton:SetPoint("LEFT", self.runButton, "RIGHT", 4, 0)
+end
+
+-- Lay rows top to bottom in a scroll child, reusing row frames.
+-- items: { text, indent?, onClick?, selected? }
+function Window:_layout(pool, content, width, items)
+	local y = 0
+	for i, item in ipairs(items) do
+		local row = pool[i]
+		if not row then
+			row = self.createFrame("Button", nil, content)
+			row:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
+			local label = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+			label:SetPoint("TOPLEFT", row, "TOPLEFT", 2, -1)
+			label:SetJustifyH("LEFT")
+			label:SetJustifyV("TOP")
+			label:SetWordWrap(true)
+			row.label = label
+			pool[i] = row
+		end
+		local indent = item.indent or 0
+		row:ClearAllPoints()
+		row:SetPoint("TOPLEFT", content, "TOPLEFT", indent, -y)
+		row.label:SetWidth(width - indent - 4)
+		row.label:SetText(item.text)
+		local height = math.max(ROW_HEIGHT, (row.label:GetStringHeight() or 0) + 3)
+		row:SetSize(width - indent, height)
+		row:SetScript("OnClick", item.onClick)
+		row:EnableMouse(item.onClick ~= nil)
+		if item.selected then
+			row:LockHighlight()
+		else
+			row:UnlockHighlight()
+		end
+		row:Show()
+		y = y + height
+	end
+	for i = #items + 1, #pool do
+		pool[i]:Hide()
+	end
+	content:SetHeight(math.max(y, 1))
+end
+
+-- The function that runs a suite, following names that point at another suite.
+function Window:_runFor(suite)
+	local fn = suite and self.opts.run[suite]
+	for _ = 1, 8 do
+		if type(fn) ~= "string" then
+			break
+		end
+		fn = self.opts.run[fn]
+	end
+	return type(fn) == "function" and fn or nil
+end
+
+function Window:_suites()
+	local names, seen = {}, {}
+	for _, name in ipairs(self.store:Suites()) do
+		names[#names + 1], seen[name] = name, true
+	end
+	for name in pairs(self.opts.run) do
+		if not seen[name] then
+			names[#names + 1] = name
+		end
+	end
+	table.sort(names)
+	return names
+end
+
+function Window:_toggle(key, default)
+	local current = self.expanded[key]
+	if current == nil then
+		current = default
+	end
+	self.expanded[key] = not current
+	self:Refresh()
+end
+
+function Window:_isExpanded(key, default)
+	local v = self.expanded[key]
+	if v == nil then
+		return default
+	end
+	return v
+end
+
+-- A collapsible header row.
+function Window:_group(items, key, default, label, indent)
+	local open = self:_isExpanded(key, default)
+	items[#items + 1] = {
+		text = (open and "[-] " or "[+] ") .. label,
+		indent = indent,
+		onClick = function()
+			self:_toggle(key, default)
+		end,
+	}
+	return open
+end
+
+function Window:_detailItems(suite, entry, status)
+	local items = {}
+	if not entry then
+		items[1] = { text = GREY .. "No results yet. Press Run.|r" }
+		return items
+	end
+	local cases = entry.cases or {}
+
+	-- Assertions, grouped by section in the order they ran.
+	local sections, order = {}, {}
+	for _, c in ipairs(cases) do
+		local name = c.section or "Assertions"
+		if not sections[name] then
+			sections[name] = { ok = 0, bad = 0 }
+			order[#order + 1] = name
+		end
+		local s = sections[name]
+		s[#s + 1] = c
+		if c.ok then
+			s.ok = s.ok + 1
+		else
+			s.bad = s.bad + 1
+		end
+	end
+	local lastSection = order[#order]
+	for _, name in ipairs(order) do
+		local s = sections[name]
+		-- Open by default: a section with a failure, or the one a live run is in.
+		local default = s.bad > 0 or (status == "running" and name == lastSection)
+		local icon = s.bad > 0 and ICON.fail or ICON.pass
+		if self:_group(items, suite .. "\0" .. name, default, icon .. " " .. name .. "  " .. countText(s.ok, s.bad), 0) then
+			for _, c in ipairs(s) do
+				items[#items + 1] = { text = (c.ok and ICON.pass or ICON.fail) .. " " .. c.name, indent = 18 }
+				if c.detail then
+					items[#items + 1] = { text = RED .. c.detail .. "|r", indent = 36 }
+				end
+			end
+		end
+	end
+
+	-- Results saved before cases were kept: only the failed list.
+	if #cases == 0 then
+		for _, line in ipairs(entry.failed or {}) do
+			items[#items + 1] = { text = ICON.fail .. " " .. RED .. line .. "|r" }
+		end
+	end
+
+	local notes = entry.notes or {}
+	if #notes > 0 then
+		if self:_group(items, suite .. "\0notes", #cases == 0, "Notes (" .. #notes .. ")", 0) then
+			for _, line in ipairs(notes) do
+				items[#items + 1] = { text = line, indent = 18 }
+			end
+		end
+	end
+
+	local history = entry.history or {}
+	if #history > 0 then
+		if self:_group(items, suite .. "\0history", false, "Earlier runs (" .. #history .. ")", 0) then
+			for i, run in ipairs(history) do
+				local runStatus = run.running and "unfinished"
+					or ((run.failures or 0) > 0 and "fail")
+					or (run.successes and "pass")
+					or "notes"
+				local key = suite .. "\0history" .. i
+				local hasFailed = run.failed and #run.failed > 0
+				local label = STATUS_ICON[runStatus]
+					.. " "
+					.. (run.time or "?")
+					.. "  "
+					.. countText(run.successes, run.failures)
+					.. GREY
+					.. "  "
+					.. tostring(run.addonVersion or "")
+					.. "|r"
+				if hasFailed then
+					if self:_group(items, key, false, label, 18) then
+						for _, line in ipairs(run.failed) do
+							items[#items + 1] = { text = RED .. line .. "|r", indent = 36 }
+						end
+					end
+				else
+					items[#items + 1] = { text = label, indent = 18 }
+				end
+			end
+		end
+	end
+
+	if #items == 0 then
+		items[1] = { text = GREY .. "Nothing recorded.|r" }
+	end
+	return items
+end
+
+--- Redraw from the store.
+function Window:Refresh()
+	self:_ensure()
+	self.pending = false
+	local store = self.store
+	local suites = self:_suites()
+	if not self.selected or not (store:Get(self.selected) or self.opts.run[self.selected]) then
+		self.selected = suites[1]
+	end
+
+	local listItems = {}
+	for _, suite in ipairs(suites) do
+		local entry = store:Get(suite)
+		local status = suiteStatus(store, suite, entry)
+		listItems[#listItems + 1] = {
+			text = STATUS_ICON[status] .. " " .. suite .. "  " .. countText(counts(entry)),
+			selected = suite == self.selected,
+			onClick = function()
+				self.selected = suite
+				self:Refresh()
+			end,
+		}
+	end
+	if #listItems == 0 then
+		listItems[1] = { text = GREY .. "No suites yet.|r" }
+	end
+	self:_layout(self.listRows, self.listContent, LIST_WIDTH, listItems)
+
+	local suite = self.selected
+	local entry = suite and store:Get(suite)
+	local status = suite and suiteStatus(store, suite, entry) or "none"
+
+	self.copyButton:SetText(self.copyMode and "Show results" or "Copy text")
+	self.runButton:SetEnabled(self:_runFor(suite) ~= nil)
+
+	if self.copyMode then
+		self.copyText = store:Format({ plain = true })
+		self.editBox:SetText(self.copyText)
+		self.copyScroll:Show()
+		self.detailScroll:Hide()
+		self.header:Hide()
+		self.subHeader:Hide()
+		self.bar:Hide()
+		return
+	end
+	self.copyScroll:Hide()
+	self.detailScroll:Show()
+	self.header:Show()
+	self.subHeader:Show()
+
+	self.header:SetText((suite or "") .. "  " .. STATUS_TEXT[status] .. "  " .. countText(counts(entry)))
+	local meta = {}
+	if entry then
+		for _, key in ipairs({ "time", "addonVersion", "interface", "build" }) do
+			if entry[key] ~= nil and entry[key] ~= "" then
+				meta[#meta + 1] = tostring(entry[key])
+			end
+		end
+	end
+	self.subHeader:SetText(GREY .. table.concat(meta, "  -  ") .. "|r")
+
+	if status == "running" then
+		local done = entry and entry.cases and #entry.cases or 0
+		local expected = store:Expected(suite)
+		local total = math.max(expected or done, done, 1)
+		self.bar:SetMinMaxValues(0, total)
+		self.bar:SetValue(done)
+		self.bar.text:SetText(expected and (done .. " / " .. expected) or (done .. " so far"))
+		self.bar:Show()
+	else
+		self.bar:Hide()
+	end
+
+	self:_layout(self.detailRows, self.detailContent, self.detailWidth, self:_detailItems(suite or "", entry, status))
+end
+
+-- Many assertions can land in one frame during a run; redraw once after them.
+function Window:_scheduleRefresh()
+	if not self:IsShown() or self.pending then
+		return
+	end
+	if C_Timer and C_Timer.After then
+		self.pending = true
+		C_Timer.After(0, function()
+			self.pending = false
+			if self:IsShown() then
+				self:Refresh()
+			end
+		end)
+	else
+		self:Refresh()
+	end
+end
+
+--- Select a suite in the window.
+---@param suite string
+function Window:Select(suite)
+	self.selected = suite
+	if self:IsShown() then
+		self:Refresh()
+	end
+end
+
+function Window:Show()
+	self:Refresh()
+	self.frame:Show()
+end
+
+function Window:Hide()
+	if self.frame then
+		self.frame:Hide()
+	end
+end
+
+function Window:IsShown()
+	return self.frame ~= nil and self.frame:IsShown()
+end
+
+function Window:Toggle()
+	if self:IsShown() then
+		self:Hide()
+	else
+		self:Show()
+	end
+end
+
+--- The text of the visible rows in the suite list ("list") or the detail pane ("detail").
+--- For specs.
+---@param pane "list"|"detail"
+---@return string[]
+function Window:_visibleText(pane)
+	local out = {}
+	for _, row in ipairs(pane == "list" and self.listRows or self.detailRows) do
+		if row:IsShown() then
+			out[#out + 1] = row.label:GetText()
+		end
+	end
+	return out
 end
 
 return lib
