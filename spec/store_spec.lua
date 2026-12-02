@@ -383,6 +383,99 @@ describe("Results store", function()
 			assert.matches("[DID NOT FINISH]", reloaded:Format(), 1, true)
 		end)
 
+		describe("note-only suites", function()
+			local function statusAfterReload()
+				local reloaded = lib:NewResultsStore({
+					root = function()
+						return root
+					end,
+				})
+				return reloaded:Format():match("%[(.-)%]")
+			end
+
+			it("Begin with notesOnly never counts as running", function()
+				store:Begin("Probe", { notesOnly = true })
+				store:Note("Probe", "line")
+				assert.is_nil(root.Probe.running)
+				assert.is_false(store:IsRunning("Probe"))
+				assert.equals("NOTES", statusAfterReload())
+			end)
+
+			it("Begin with notesOnly still moves the previous run to history and clears notes", function()
+				store:Begin("Probe", { notesOnly = true })
+				store:Note("Probe", "old")
+				store:Begin("Probe", { notesOnly = true })
+				assert.same({}, root.Probe.notes)
+				assert.same({ "old" }, root.Probe.history[1].notes)
+				assert.is_nil(root.Probe.history[1].running)
+			end)
+
+			it("Finish ends a note-only run without counts", function()
+				store:Begin("Probe")
+				store:Note("Probe", "line")
+				assert.is_true(store:IsRunning("Probe"))
+				store:Finish("Probe")
+				assert.is_nil(root.Probe.running)
+				assert.is_false(store:IsRunning("Probe"))
+				assert.is_nil(root.Probe.successes)
+				assert.same({ "line" }, root.Probe.notes)
+				assert.equals("NOTES", statusAfterReload())
+			end)
+
+			it("Finish tells listeners, like Record", function()
+				local kinds = {}
+				store:Begin("Probe")
+				store:OnChange(function(_, kind)
+					kinds[#kinds + 1] = kind
+				end)
+				store:Finish("Probe")
+				assert.same({ "record" }, kinds)
+			end)
+
+			it("Finish does nothing while the saved variables are not ready", function()
+				local s = lib:NewResultsStore({
+					root = function()
+						return nil
+					end,
+				})
+				assert.has_no.errors(function()
+					s:Finish("Probe")
+				end)
+			end)
+
+			it("a runner's suite still ends with Record", function()
+				store:Begin("Smoke")
+				runner:assertEqual(1, 1, "one")
+				runner:displayResults()
+				assert.equals("PASS", statusAfterReload())
+			end)
+		end)
+
+		it("RunnerOptions still calls a record and onCase passed in", function()
+			local recorded, cased
+			local r = lib:NewRunner(
+				"Smoke",
+				store:RunnerOptions({
+					printHeader = function() end,
+					printLine = function() end,
+					raiseError = function() end,
+					record = function(result)
+						recorded = result.successes
+					end,
+					onCase = function(case)
+						cased = case.name
+					end,
+				})
+			)
+			store:Begin("Smoke")
+			r:assertEqual(1, 1, "one")
+			r:displayResults()
+			assert.equals("one", cased)
+			assert.equals(1, recorded)
+			assert.equals(1, root.Smoke.successes)
+			assert.equals(1, #root.Smoke.cases)
+		end)
+
 		it("OnChange passes the kind of change", function()
 			local kinds = {}
 			store:OnChange(function(_, kind)

@@ -307,15 +307,34 @@ function Store:OnChange(fn)
 end
 
 --- Start a fresh record for a suite; call at the top of a run. The previous run moves to
---- the suite's history.
+--- the suite's history. The suite counts as running until `Record` or `Finish`.
 ---@param suite string
-function Store:Begin(suite)
+---@param opts? {notesOnly?: boolean}
+--- `notesOnly` starts a suite that only records notes and ends with no call: it never
+--- counts as running.
+function Store:Begin(suite, opts)
 	local entry = self:_entry(suite, true)
 	if entry then
-		-- Cleared by Record. Still set after a reload means the run stopped part way.
-		entry.running = true
-		self.live[suite] = true
+		if not (opts and opts.notesOnly) then
+			-- Cleared by Record or Finish. Still set after a reload means the run stopped
+			-- part way.
+			entry.running = true
+			self.live[suite] = true
+		end
 		self:_changed(suite, "begin")
+	end
+end
+
+--- End a suite's run without counts, for a suite that only records notes and finishes
+--- later than `Begin` (for example after a timer). A runner's suite ends with `Record`.
+---@param suite string
+function Store:Finish(suite)
+	local root = self.rootFn()
+	local entry = root and root[suite]
+	self.live[suite] = nil
+	if entry then
+		entry.running = nil
+		self:_changed(suite, "record")
 	end
 end
 
@@ -404,18 +423,26 @@ function Store:Record(result)
 end
 
 --- Runner options that record into this store.
----@param extra? table other runner options (printHeader, printLine, raiseError)
+--- A `record` or `onCase` in `extra` still runs, after the store's.
+---@param extra? table other runner options (printHeader, printLine, raiseError, record, onCase)
 ---@return table
 function Store:RunnerOptions(extra)
 	local opts = {}
 	for k, v in pairs(extra or {}) do
 		opts[k] = v
 	end
+	local record, onCase = opts.record, opts.onCase
 	opts.record = function(result)
 		self:Record(result)
+		if record then
+			record(result)
+		end
 	end
 	opts.onCase = function(case)
 		self:Case(case.suite, case)
+		if onCase then
+			onCase(case)
+		end
 	end
 	return opts
 end
@@ -789,9 +816,10 @@ end
 --- shows progress against the previous run's assertion count. **Copy text** swaps in the
 --- results as plain text for a bug report.
 ---@param store LibGameTestStore
----@param opts? {title?: string, run?: table<string, fun()>, width?: number, height?: number, strata?: string, followRuns?: boolean, createFrame?: function}
---- `run` maps a suite name to a function that runs it; the **Run** button calls the
---- selected suite's. Suites in `run` are listed before they have results.
+---@param opts? {title?: string, run?: table<string, fun()|string>, width?: number, height?: number, strata?: string, followRuns?: boolean, createFrame?: function}
+--- `run` maps a suite name to a function that runs it, or to the name of another suite
+--- whose run also produces it (`["Smoke Test: Items"] = "Smoke Test"`); the **Run**
+--- button calls the selected suite's. Suites in `run` are listed before they have results.
 --- `followRuns` (default true) selects a suite when its run begins.
 ---@return LibGameTestWindow
 function lib:NewResultsWindow(store, opts)
@@ -919,7 +947,7 @@ function Window:_ensure()
 
 	-- Bottom row.
 	self.runButton = self:_button(frame, "Run", 90, function()
-		local fn = self.selected and self.opts.run[self.selected]
+		local fn = self:_runFor(self.selected)
 		if fn then
 			fn()
 		end
@@ -974,6 +1002,18 @@ function Window:_layout(pool, content, width, items)
 		pool[i]:Hide()
 	end
 	content:SetHeight(math.max(y, 1))
+end
+
+-- The function that runs a suite, following names that point at another suite.
+function Window:_runFor(suite)
+	local fn = suite and self.opts.run[suite]
+	for _ = 1, 8 do
+		if type(fn) ~= "string" then
+			break
+		end
+		fn = self.opts.run[fn]
+	end
+	return type(fn) == "function" and fn or nil
 end
 
 function Window:_suites()
@@ -1147,7 +1187,7 @@ function Window:Refresh()
 	local status = suite and suiteStatus(store, suite, entry) or "none"
 
 	self.copyButton:SetText(self.copyMode and "Show results" or "Copy text")
-	self.runButton:SetEnabled(suite ~= nil and self.opts.run[suite] ~= nil)
+	self.runButton:SetEnabled(self:_runFor(suite) ~= nil)
 
 	if self.copyMode then
 		self.copyText = store:Format({ plain = true })

@@ -69,7 +69,11 @@ SlashCmdList.MYADDONDEBUG = function() buttons:Toggle() end
 
 local window = LibGameTest:NewResultsWindow(store, {
 	title = "MyAddon tests",
-	run = { ["Smoke Test"] = function() MyAddon:SmokeTest() end },
+	run = {
+		["Smoke Test"] = function() MyAddon:SmokeTest() end,
+		-- a suite produced by another suite's run
+		["Smoke Test: Items"] = "Smoke Test",
+	},
 })
 SLASH_MYADDONRESULTS1 = "/myaddonresults"
 SlashCmdList.MYADDONRESULTS = function() window:Toggle() end
@@ -119,7 +123,14 @@ end)
 
 A runner made with `store:RunnerOptions()` fills `cases` as it goes. `store:Suites()`, `store:Get(suite)`, `store:IsRunning(suite)`, `store:Expected(suite)` and `store:Format(opts)` read the store; `Format` returns the text the window shows (`plain = true` strips color codes and links).
 
-A suite that only records notes has no `successes` or `failures`. The game writes SavedVariables only on `/reload` or logout, which is why the debug buttons end with **Reload UI**.
+A suite that only records notes has no `successes` or `failures`. A suite counts as running from `Begin` until `Record`, so a note-only suite must end another way, or the window shows it as running and, after a reload, as did not finish:
+
+| Note-only suite | Call |
+| --- | --- |
+| Finishes before `Begin`'s caller returns | `store:Begin(suite, { notesOnly = true })`: never counts as running |
+| Finishes later (a timer, items loading) | `store:Begin(suite)`, then `store:Finish(suite)` when done: shows as running until then |
+
+Both end as "Notes only" in the window. The game writes SavedVariables only on `/reload` or logout, which is why the debug buttons end with **Reload UI**.
 
 Reading the results from outside the game, across every installed flavor, is done by `deck.py` in the [wow-addon-agent-tools](https://github.com/McTalian-WoW-Addons/wow-addon-agent-tools) plugin (`deck.py matrix`).
 

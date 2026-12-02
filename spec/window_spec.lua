@@ -344,6 +344,56 @@ describe("Results window", function()
 		assert.equals("Smoke", ran)
 	end)
 
+	it("a run entry can name another suite whose run produces it", function()
+		local ran = 0
+		store:Note("Smoke Test: Items", "x")
+		local w = newWindow({
+			run = {
+				["Smoke Test"] = function()
+					ran = ran + 1
+				end,
+				["Smoke Test: Items"] = "Smoke Test",
+			},
+		})
+		w:Show()
+		w:Select("Smoke Test: Items")
+		assert.is_true(w.runButton.enabled)
+		w.runButton.scripts.OnClick()
+		assert.equals(1, ran)
+	end)
+
+	describe("note-only suites", function()
+		it("Begin with notesOnly shows Notes only, not Running", function()
+			local w = newWindow()
+			w:Show()
+			store:Begin("Probe", { notesOnly = true })
+			store:Note("Probe", "line")
+			flush()
+			assert.matches("Notes only", w.header.text, 1, true)
+			assert.is_false(w.bar:IsShown())
+		end)
+
+		it("shows Running until Finish, then Notes only, and never Did not finish after a reload", function()
+			local w = newWindow()
+			w:Show()
+			store:Begin("Rows")
+			store:Note("Rows", "audit line")
+			flush()
+			assert.matches("Running", w.header.text, 1, true)
+			store:Finish("Rows")
+			flush()
+			assert.matches("Notes only", w.header.text, 1, true)
+			store = lib:NewResultsStore({
+				root = function()
+					return root
+				end,
+			})
+			local after = newWindow()
+			after:Show()
+			assert.matches("Notes only", after.header.text, 1, true)
+		end)
+	end)
+
 	it("Copy text swaps in the plain-text results, selected for copying, and back", function()
 		smokeRun()
 		local w = newWindow()
