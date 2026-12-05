@@ -8,7 +8,9 @@ describe("Verify reload prompt", function()
 		function f:SetSize() end
 		function f:SetWidth() end
 		function f:SetPoint() end
-		function f:SetFrameStrata() end
+		function f:SetFrameStrata(strata)
+			self.strata = strata
+		end
 		function f:SetText(t)
 			self.text = t
 		end
@@ -204,6 +206,11 @@ describe("Verify reload prompt", function()
 		verify:Run()
 		newVerify({ suite = "Other" }):Run("noreload")
 		assert.is_true(prompt():IsShown())
+	end)
+
+	it("sits in a strata above the results window's default", function()
+		verify:Run()
+		assert.equals("FULLSCREEN_DIALOG", prompt().strata)
 	end)
 
 	it("uses the backdrop template when the client has it", function()

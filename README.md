@@ -188,7 +188,7 @@ A note, `Verify ran X of Y steps`, is added when the run ends. A run that never 
 
 ### Reload prompt
 
-The game writes SavedVariables only on `/reload` or logout, and addon code may call `ReloadUI` only from a click. So when a run ends, the library shows a small frame in the middle of the screen:
+The game writes SavedVariables only on `/reload` or logout, and addon code may call `ReloadUI` only from a click. So when a run ends, the library shows a small frame in the middle of the screen, above the results window:
 
 | Part | Effect |
 | --- | --- |

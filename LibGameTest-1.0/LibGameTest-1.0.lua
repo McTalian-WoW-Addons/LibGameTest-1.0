@@ -914,7 +914,8 @@ local function reloadPrompt(createFrame)
 	local frame = createFrame("Frame", nil, UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
 	frame:SetSize(360, 100)
 	frame:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
-	frame:SetFrameStrata("DIALOG")
+	-- Above the results window, whose Run button can start the run.
+	frame:SetFrameStrata("FULLSCREEN_DIALOG")
 	if frame.SetBackdrop then
 		frame:SetBackdrop({
 			bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
