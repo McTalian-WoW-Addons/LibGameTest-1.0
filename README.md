@@ -137,7 +137,7 @@ end
 | `list` | Nothing; prints each step with its tags |
 | `noreload` | A flag, not a tag: no reload prompt at the end of the run. The library shows no prompt yet. |
 
-An unknown tag prints the known tags and runs nothing. `Run` returns `true` when a run started.
+An unknown tag prints the known tags and runs nothing. `Run` returns `true` when a run started. A run that picks no step (no step has a default tag, or none is registered) saves a failed case, so it never reads as a pass.
 
 | Option | Default | Effect |
 | --- | --- | --- |

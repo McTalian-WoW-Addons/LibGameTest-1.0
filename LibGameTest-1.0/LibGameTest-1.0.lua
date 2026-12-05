@@ -850,6 +850,10 @@ function Verify:_advance(selected, index, total)
 		end
 	end
 	self.store:Note(self.suite, "Verify ran " .. #self.selection.ran .. " of " .. total .. " steps")
+	-- A run that checked nothing because nothing was picked must not read as a pass.
+	if #selected == 0 then
+		self.runner:assertEqual(false, true, "Verify: at least one step is picked")
+	end
 	self.runner:displayResults()
 	self.store:Finish(self.suite)
 	self.running = false

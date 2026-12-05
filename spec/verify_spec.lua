@@ -107,6 +107,28 @@ describe("Verify", function()
 			assert.same({ "Money" }, ran)
 		end)
 
+		it("records a failure when the words pick no step", function()
+			verify = lib:NewVerify(store, {
+				defaultTags = { "none" },
+				printLine = function() end,
+				printHeader = function() end,
+			})
+			threeSteps()
+			assert.is_true(verify:Run())
+			assert.same({}, ran)
+			assert.equals(0, root.Verify.successes)
+			assert.equals(1, root.Verify.failures)
+			assert.equals("Verify: at least one step is picked", root.Verify.cases[1].name)
+			assert.matches("[FAIL]", store:Format(), 1, true)
+			assert.is_nil(root.Verify.running)
+		end)
+
+		it("records the same failure when no step is registered", function()
+			verify = lib:NewVerify(store, { printLine = function() end, printHeader = function() end })
+			verify:Run("all")
+			assert.equals(1, root.Verify.failures)
+		end)
+
 		it("list prints each step with its tags and runs nothing", function()
 			assert.is_false(verify:Run("list"))
 			assert.same({ "Basics [core]", "New thing [recent]", "Money [money]" }, printed)
