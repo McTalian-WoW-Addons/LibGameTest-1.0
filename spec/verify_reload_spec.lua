@@ -8,6 +8,9 @@ describe("Verify reload prompt", function()
 		function f:SetSize() end
 		function f:SetWidth() end
 		function f:SetPoint() end
+		function f:EnableMouse(enabled)
+			self.mouse = enabled
+		end
 		function f:SetFrameStrata(strata)
 			self.strata = strata
 		end
@@ -211,6 +214,11 @@ describe("Verify reload prompt", function()
 	it("sits in a strata above the results window's default", function()
 		verify:Run()
 		assert.equals("FULLSCREEN_DIALOG", prompt().strata)
+	end)
+
+	it("takes the mouse, so clicks do not pass through", function()
+		verify:Run()
+		assert.is_true(prompt().mouse)
 	end)
 
 	it("uses the backdrop template when the client has it", function()

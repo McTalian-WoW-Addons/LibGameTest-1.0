@@ -916,6 +916,8 @@ local function reloadPrompt(createFrame)
 	frame:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
 	-- Above the results window, whose Run button can start the run.
 	frame:SetFrameStrata("FULLSCREEN_DIALOG")
+	-- A click on the background must not reach what is behind.
+	frame:EnableMouse(true)
 	if frame.SetBackdrop then
 		frame:SetBackdrop({
 			bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
