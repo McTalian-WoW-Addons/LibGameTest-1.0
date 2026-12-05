@@ -1,7 +1,7 @@
 --- LibGameTest-1.0
 --- An in-game test runner, a results store that survives a /reload and keeps a short history,
---- a results window, a wait-for-items helper and a stack of debug buttons, for WoW addons that
---- want to check themselves on every client.
+--- a tagged step runner, a results window, a wait-for-items helper and a stack of debug
+--- buttons, for WoW addons that want to check themselves on every client.
 ---
 --- The results store writes `testResults[suite]` in a fixed shape (see README) so a tool
 --- outside the game can read the SavedVariables file after a reload and report a pass/fail
@@ -12,7 +12,7 @@
 ---@class LibGameTest
 local lib
 
-local MAJOR, MINOR = "LibGameTest-1.0", 2
+local MAJOR, MINOR = "LibGameTest-1.0", 3
 if LibStub then
 	lib = LibStub:NewLibrary(MAJOR, MINOR)
 	if not lib then
@@ -33,6 +33,7 @@ lib.MAJOR, lib.MINOR = MAJOR, MINOR
 ---@field dotSummary string
 ---@field successCount number
 ---@field failureCount number
+---@field skipCount number
 ---@field currentSection string?
 local Runner = {}
 Runner.__index = Runner
@@ -49,8 +50,9 @@ end
 ---@field suite string
 ---@field section string?
 ---@field name string
----@field ok boolean
+---@field ok boolean? nil for a skipped case
 ---@field detail string? "expected X, got Y (error)" when the assertion failed
+---@field skip string? why the case was skipped; a skipped case is neither a pass nor a failure
 
 ---@class LibGameTestResult
 ---@field suite string
@@ -81,6 +83,7 @@ function Runner:reset()
 	self.dotSummary = ""
 	self.successCount = 0
 	self.failureCount = 0
+	self.skipCount = 0
 	self.currentSection = nil
 end
 
@@ -120,6 +123,22 @@ function Runner:assertEqual(actual, expected, testName, err)
 	end
 end
 
+--- Record a case that could not be checked here. It counts as neither pass nor failure.
+---@param testName string
+---@param reason? string
+function Runner:skip(testName, reason)
+	self.dotSummary = self.dotSummary .. "|cff9d9d9d-|r"
+	self.skipCount = self.skipCount + 1
+	if self.onCase then
+		self.onCase({
+			suite = self.suiteName,
+			section = self.currentSection,
+			name = testName,
+			skip = reason or "skipped",
+		})
+	end
+end
+
 --- Run a function inside pcall and record pass/fail; extra arguments go to the function.
 ---@param testFunction function
 ---@param testName string
@@ -143,6 +162,9 @@ function Runner:displayResults()
 	self.printLine("|cff00ff00Successes: " .. self.successCount .. "|r")
 	if self.failureCount > 0 then
 		self.printLine("|cffff0000Failures: " .. self.failureCount .. "|r")
+	end
+	if self.skipCount > 0 then
+		self.printLine("|cff9d9d9dSkipped: " .. self.skipCount .. "|r")
 	end
 
 	local failed = {}
@@ -346,7 +368,8 @@ function Store:IsRunning(suite)
 end
 
 --- Keep one assertion with the suite's latest run. Wired up by RunnerOptions; a later
---- assertion with the same name replaces the earlier one.
+--- assertion with the same name replaces the earlier one. A case with `skip` (the reason) is
+--- stored without `ok`, so it counts as neither pass nor failure.
 ---@param suite string
 ---@param case LibGameTestCase
 function Store:Case(suite, case)
@@ -371,7 +394,11 @@ function Store:Case(suite, case)
 		i = #entry.cases + 1
 		index.byName[case.name] = i
 	end
-	entry.cases[i] = { section = case.section, name = case.name, ok = case.ok, detail = case.detail }
+	local ok = case.ok
+	if case.skip then
+		ok = nil
+	end
+	entry.cases[i] = { section = case.section, name = case.name, ok = ok, detail = case.detail, skip = case.skip }
 	self:_changed(suite, "case")
 end
 
@@ -543,6 +570,328 @@ function Store:Format(opts)
 		return "No results yet."
 	end
 	return table.concat(lines, "\n")
+end
+
+-- ── Verify: tagged steps ──────────────────────────────────────────────────────
+
+---@class LibGameTestStep
+---@field name string
+---@field tags? string[]
+---@field timeout? number Seconds an async step has to call `ctx:done()` (default 25)
+---@field async? boolean The step ends at `ctx:done()` instead of when `run` returns
+---@field run fun(ctx: LibGameTestContext)
+
+---@class LibGameTestSelection
+---@field words string[] What was asked for, lowercased
+---@field tags string[] The tags that picked the steps; empty for `all`
+---@field ran string[] Steps that were started
+---@field notRun string[] Steps the words did not pick
+---@field skipped {name: string, reason: string}[] Cases skipped with `ctx:skip`
+---@field errored {name: string, error: string}[] Steps that raised an error
+---@field timedOut string[] Async steps that never called `ctx:done()`
+
+---@class LibGameTestContext
+---@field undo {set: fun(self: any, target: table, key: any, value: any)}
+local Context = {}
+Context.__index = Context
+
+-- A context is closed once its step ends. A late callback of a timed-out step must not add
+-- cases to a later step, or change a setting that nothing would put back.
+local function newContext(verify)
+	local ctx = setmetatable({ verify = verify, closed = false, finished = false, restores = {} }, Context)
+	ctx.undo = {
+		--- Set target[key] for the length of the step. A key the table did not hold itself
+		--- goes back to nil, so a metatable default shows through again.
+		set = function(_, target, key, value)
+			if ctx.closed then
+				return
+			end
+			local previous = rawget(target, key)
+			target[key] = value
+			ctx.restores[#ctx.restores + 1] = function()
+				target[key] = previous
+			end
+		end,
+	}
+	return ctx
+end
+
+--- Record that `actual` equals `expected`.
+---@param actual any
+---@param expected any
+---@param name string `Area: what`
+function Context:check(actual, expected, name)
+	if not self.closed then
+		self.verify.runner:assertEqual(actual, expected, name)
+	end
+end
+
+--- Record that `value` is neither nil nor false.
+---@param value any
+---@param name string `Area: what`
+function Context:isTrue(value, name)
+	self:check(value and true or false, true, name)
+end
+
+--- Record a case this client cannot check. It is not a failure.
+---@param name string `Area: what`
+---@param reason string
+function Context:skip(name, reason)
+	if self.closed then
+		return
+	end
+	reason = reason or "skipped"
+	local skipped = self.verify.selection.skipped
+	skipped[#skipped + 1] = { name = name, reason = reason }
+	self.verify.runner:skip(name, reason)
+end
+
+--- Print a diagnostic line and keep it with the results.
+---@param text string
+function Context:note(text)
+	if not self.closed then
+		self.verify.store:Note(self.verify.suite, text)
+	end
+end
+
+--- End an async step.
+function Context:done()
+	if self.closed or self.finished then
+		return
+	end
+	self.finished = true
+	-- Still inside `run`: the step is closed when it returns.
+	if self.onDone then
+		self.onDone()
+	end
+end
+
+function Context:_close()
+	self.closed = true
+	for i = #self.restores, 1, -1 do
+		local ok, err = pcall(self.restores[i])
+		if not ok then
+			self.verify.store:Note(self.verify.suite, "Verify could not undo a change: " .. tostring(err))
+		end
+	end
+	self.restores = {}
+end
+
+---@class LibGameTestVerify
+---@field store LibGameTestStore
+---@field suite string
+---@field steps LibGameTestStep[]
+---@field running boolean
+---@field noReload boolean Whether the latest run was asked for with `noreload`
+---@field selection LibGameTestSelection? The latest run's record
+local Verify = {}
+Verify.__index = Verify
+
+--- Create a step runner that saves its results in `store`.
+---@param store LibGameTestStore
+---@param opts? {suite?: string, printLine?: fun(msg: string), printHeader?: fun(msg: string), defaultTags?: string[]}
+--- `suite` (default "Verify") names the saved suite. `defaultTags` (default `core` and
+--- `recent`) pick the steps when no tag is asked for.
+---@return LibGameTestVerify
+function lib:NewVerify(store, opts)
+	assert(type(store) == "table" and store.Begin, "NewVerify needs a results store")
+	opts = opts or {}
+	local verify = setmetatable({}, Verify)
+	verify.store = store
+	verify.suite = opts.suite or "Verify"
+	verify.printLine = opts.printLine or print
+	verify.defaultTags = opts.defaultTags or { "core", "recent" }
+	verify.steps = {}
+	verify.running = false
+	verify.noReload = false
+	verify.runner = lib:NewRunner(
+		verify.suite,
+		store:RunnerOptions({
+			printLine = verify.printLine,
+			printHeader = opts.printHeader or print,
+			-- A failed check must not stop the caller; the failures are in the saved results.
+			raiseError = function() end,
+		})
+	)
+	return verify
+end
+
+--- Register a step. Steps run in the order they were registered.
+---@param step LibGameTestStep
+function Verify:Step(step)
+	assert(type(step) == "table" and type(step.name) == "string", "Step needs a name")
+	assert(type(step.run) == "function", "Step needs a run function")
+	self.steps[#self.steps + 1] = step
+end
+
+function Verify:_knownTags()
+	local seen, tags = {}, {}
+	for _, step in ipairs(self.steps) do
+		for _, tag in ipairs(step.tags or {}) do
+			tag = tag:lower()
+			if not seen[tag] then
+				seen[tag] = true
+				tags[#tags + 1] = tag
+			end
+		end
+	end
+	table.sort(tags)
+	return tags, seen
+end
+
+local function parseWords(input)
+	if type(input) == "table" then
+		input = table.concat(input, " ")
+	end
+	local parsed = { words = {}, tags = {} }
+	local seen = {}
+	for word in (input or ""):lower():gmatch("%S+") do
+		parsed.words[#parsed.words + 1] = word
+		if word == "list" or word == "all" or word == "noreload" then
+			parsed[word] = true
+		elseif not seen[word] then
+			seen[word] = true
+			parsed.tags[#parsed.tags + 1] = word
+		end
+	end
+	return parsed
+end
+
+local function pickedBy(step, wanted)
+	for _, tag in ipairs(step.tags or {}) do
+		if wanted[tag:lower()] then
+			return true
+		end
+	end
+	return false
+end
+
+--- Run the steps the words pick, one after another. `list` prints every step with its tags
+--- and runs nothing; `all` picks every step; `noreload` asks for no reload prompt; any other
+--- word is a tag; no tags picks the steps with a default tag.
+---@param words? string|string[] e.g. the slash command's message
+---@return boolean started false for `list`, an unknown tag, or while a run is going
+function Verify:Run(words)
+	local parsed = parseWords(words)
+	local known, isKnown = self:_knownTags()
+
+	if parsed.list then
+		for _, step in ipairs(self.steps) do
+			self.printLine(step.name .. " [" .. table.concat(step.tags or {}, ", ") .. "]")
+		end
+		return false
+	end
+
+	local unknown = {}
+	for _, tag in ipairs(parsed.tags) do
+		if not isKnown[tag] then
+			unknown[#unknown + 1] = tag
+		end
+	end
+	if #unknown > 0 then
+		self.printLine("Unknown tag: " .. table.concat(unknown, ", ") .. ". Known tags: " .. table.concat(known, ", "))
+		return false
+	end
+
+	if self.running then
+		self.printLine(self.suite .. " is already running.")
+		return false
+	end
+
+	local tags = {}
+	if not parsed.all then
+		for _, tag in ipairs(#parsed.tags > 0 and parsed.tags or self.defaultTags) do
+			tags[#tags + 1] = tag:lower()
+		end
+	end
+	local wanted = {}
+	for _, tag in ipairs(tags) do
+		wanted[tag] = true
+	end
+
+	local selection =
+		{ words = parsed.words, tags = tags, ran = {}, notRun = {}, skipped = {}, errored = {}, timedOut = {} }
+	local selected = {}
+	for _, step in ipairs(self.steps) do
+		if parsed.all or pickedBy(step, wanted) then
+			selected[#selected + 1] = step
+		else
+			selection.notRun[#selection.notRun + 1] = step.name
+		end
+	end
+
+	self.running = true
+	self.noReload = parsed.noreload == true
+	self.selection = selection
+	self.runner:reset()
+	self.store:Begin(self.suite)
+	-- Saved from the start and filled in as the run goes, so a run that stops part way
+	-- still says which step it reached.
+	local entry = self.store:Get(self.suite)
+	if entry then
+		entry.selection = selection
+	end
+
+	self:_advance(selected, 1, #self.steps)
+	return true
+end
+
+-- Run steps from `index` until one is left waiting for `ctx:done()`, or none are left.
+function Verify:_advance(selected, index, total)
+	for i = index, #selected do
+		local waiting = self:_runStep(selected[i], function()
+			-- On the next frame, so the rest of the finished step's callback runs first.
+			C_Timer.After(0, function()
+				self:_advance(selected, i + 1, total)
+			end)
+		end)
+		if waiting then
+			return
+		end
+	end
+	self.store:Note(self.suite, "Verify ran " .. #self.selection.ran .. " of " .. total .. " steps")
+	self.runner:displayResults()
+	self.store:Finish(self.suite)
+	self.running = false
+end
+
+function Verify:_stepFailed(name, what, err)
+	self.runner:assertEqual(false, true, name .. ": " .. what, err)
+end
+
+-- Returns true when the step is async and still going; `resume` is then called once it ends.
+function Verify:_runStep(step, resume)
+	local selection = self.selection
+	selection.ran[#selection.ran + 1] = step.name
+	self.runner:section(step.name)
+	local ctx = newContext(self)
+
+	local ok, err = pcall(step.run, ctx)
+	if not ok then
+		err = tostring(err)
+		selection.errored[#selection.errored + 1] = { name = step.name, error = err }
+		self:_stepFailed(step.name, "runs without an error", err)
+	end
+	if not ok or not step.async or ctx.finished then
+		ctx:_close()
+		return false
+	end
+
+	ctx.onDone = function()
+		ctx:_close()
+		resume()
+	end
+	local timeout = step.timeout or 25
+	C_Timer.After(timeout, function()
+		if ctx.closed then
+			return
+		end
+		selection.timedOut[#selection.timedOut + 1] = step.name
+		self:_stepFailed(step.name, "finishes in time", "no ctx:done() within " .. timeout .. " seconds")
+		ctx:_close()
+		resume()
+	end)
+	return true
 end
 
 -- ── Waiting for items ─────────────────────────────────────────────────────────
@@ -794,7 +1143,7 @@ local function counts(entry)
 		for _, c in ipairs(entry.cases) do
 			if c.ok then
 				ok = ok + 1
-			else
+			elseif not c.skip then
 				bad = bad + 1
 			end
 		end
@@ -1080,7 +1429,7 @@ function Window:_detailItems(suite, entry, status)
 		s[#s + 1] = c
 		if c.ok then
 			s.ok = s.ok + 1
-		else
+		elseif not c.skip then
 			s.bad = s.bad + 1
 		end
 	end
@@ -1092,7 +1441,11 @@ function Window:_detailItems(suite, entry, status)
 		local icon = s.bad > 0 and ICON.fail or ICON.pass
 		if self:_group(items, suite .. "\0" .. name, default, icon .. " " .. name .. "  " .. countText(s.ok, s.bad), 0) then
 			for _, c in ipairs(s) do
-				items[#items + 1] = { text = (c.ok and ICON.pass or ICON.fail) .. " " .. c.name, indent = 18 }
+				local mark = c.skip and STATUS_ICON.none or (c.ok and ICON.pass or ICON.fail)
+				items[#items + 1] = { text = mark .. " " .. c.name, indent = 18 }
+				if c.skip then
+					items[#items + 1] = { text = GREY .. "skipped: " .. c.skip .. "|r", indent = 36 }
+				end
 				if c.detail then
 					items[#items + 1] = { text = RED .. c.detail .. "|r", indent = 36 }
 				end
