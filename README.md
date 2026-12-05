@@ -196,7 +196,7 @@ The game writes SavedVariables only on `/reload` or logout, and addon code may c
 | **Reload** | Reloads the interface. |
 | Close | Hides the frame without reloading. |
 
-With `noreload` there is no frame; the run prints `Results save on the next /reload.` instead. The library has one such frame, built the first time it is needed. Starting another run from the same `NewVerify` hides it until that run ends. It is not a `StaticPopup`, which taints on gamepad.
+With `noreload` there is no frame; the run prints `Results save on the next /reload.` instead. The library has one such frame, built the first time it is needed. Starting any run, from any `NewVerify`, hides it, so **Reload** is not left on screen to cut that run off. It is not a `StaticPopup`, which taints on gamepad.
 
 ## Saved results
 

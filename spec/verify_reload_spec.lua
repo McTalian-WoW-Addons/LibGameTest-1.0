@@ -205,9 +205,29 @@ describe("Verify reload prompt", function()
 		assert.is_true(prompt():IsShown())
 	end)
 
-	it("stays up when another verify starts a run", function()
+	it("is hidden while another verify runs", function()
 		verify:Run()
-		newVerify({ suite = "Other" }):Run("noreload")
+		local other = newVerify({ suite = "Other" })
+		local ctxSeen
+		other:Step({
+			name = "Slow",
+			tags = { "slow" },
+			async = true,
+			run = function(ctx)
+				ctxSeen = ctx
+			end,
+		})
+		other:Run("slow")
+		assert.is_false(prompt():IsShown())
+		ctxSeen:done()
+		table.remove(timers)()
+		assert.is_true(prompt():IsShown())
+	end)
+
+	it("stays up when no run starts", function()
+		verify:Run()
+		verify:Run("list")
+		verify:Run("nope")
 		assert.is_true(prompt():IsShown())
 	end)
 

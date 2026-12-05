@@ -858,10 +858,9 @@ function Verify:Run(words)
 		end
 	end
 
-	-- The last run's prompt would call this one finished.
-	local prompt = lib.reloadPrompt
-	if prompt and prompt.owner == self then
-		prompt:Hide()
+	-- An earlier run's prompt must not offer a reload that would cut this one off.
+	if lib.reloadPrompt then
+		lib.reloadPrompt:Hide()
 	end
 
 	self.running = true
@@ -960,7 +959,6 @@ function Verify:_promptReload(total)
 		return
 	end
 	local frame = reloadPrompt(createFrame)
-	frame.owner = self
 	local message = "Verify finished: %d of %d steps. Click Reload to save results."
 	frame.text:SetText(message:format(#self.selection.ran, total))
 	frame:Show()
