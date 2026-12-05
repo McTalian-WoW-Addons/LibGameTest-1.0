@@ -352,6 +352,26 @@ describe("Verify", function()
 			assert.same({}, root.Verify.selection.timedOut)
 		end)
 
+		it("done from a later callback starts the next step one tick later", function()
+			asyncStep("Slow", {
+				run = function(ctx)
+					C_Timer.After(2, function()
+						ctx:done()
+						ran[#ran + 1] = "rest of the callback"
+					end)
+				end,
+			})
+			step("After", { "core" })
+			verify:Run()
+			local fire = table.remove(timers, 1) -- the step's own callback, registered before the timeout
+			assert.equals(2, fire.at)
+			clock = fire.at
+			fire.fn()
+			assert.same({ "rest of the callback" }, ran)
+			advance(0)
+			assert.same({ "rest of the callback", "After" }, ran)
+		end)
+
 		it("done called inside run ends the step at once", function()
 			asyncStep("Quick", {
 				run = function(ctx)
