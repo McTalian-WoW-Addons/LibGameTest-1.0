@@ -1,6 +1,6 @@
 # LibGameTest-1.0
 
-An in-game test runner, a results store that survives a `/reload` and keeps a short history, a tagged step runner, a results window, a wait-for-items helper and a stack of debug buttons for WoW addons. It lets an addon check itself on every game client and lets a tool outside the game read the outcome from the SavedVariables file.
+An in-game test runner, a results store that survives a `/reload` and keeps a short history, a tagged step runner that ends with a reload button, a results window, a wait-for-items helper and a stack of debug buttons for WoW addons. It lets an addon check itself on every game client and lets a tool outside the game read the outcome from the SavedVariables file.
 
 Works through LibStub. The runner and the results store are plain Lua and are covered by busted specs in `spec/`.
 
@@ -10,7 +10,7 @@ Works through LibStub. The runner and the results store are plain Lua and are co
 | --- | --- |
 | `NewRunner(suiteName, opts)` | Sections, `assertEqual`, `runTestSafely`, and `displayResults`, which prints the dots and counts, hands the outcome to a recorder, then raises an error listing every failure. |
 | `NewResultsStore({ root, addonVersion })` | Keeps each suite's counts, failed assertions and diagnostic lines in a table that is saved with the addon, in the fixed shape below, plus the last few runs of each suite. |
-| `NewVerify(store, opts)` | Register tagged steps once, run them by words from one slash command, and save which ran, which were skipped and why. See [Verify](#verify). |
+| `NewVerify(store, opts)` | Register tagged steps once, run them by words from one slash command, save which ran, which were skipped and why, and offer a reload button when the run ends. See [Verify](#verify). |
 | `NewResultsWindow(store, opts)` | A window with a list of suites (pass/fail marker and counts) and the selected suite's assertions grouped by section, with failure details, notes and earlier runs. It updates during a run, follows the suite that started, and shows a progress bar against the previous run's assertion count. **Run** runs the selected suite; **Copy text** shows the results as plain text for a bug report. |
 | `WhenItemsLoaded(items, callback, opts)` | Waits until a list of items has loaded (or a timeout), plus a short pause for tooltips, then runs `callback(loaded, total)`. Items the client has never cached have no info or tooltip until they load. |
 | `NewDebugButtons(specs, opts)` | A stack of buttons in the middle of the screen that run your checks from a click, so nothing has to be typed into chat. **Reload UI** is always the last button. The buttons appear after a `/reload` and hide when the character moves. |
@@ -135,7 +135,7 @@ end
 | `rows money` | Steps with any of those tags, and only those |
 | `all` | Every step |
 | `list` | Nothing; prints each step with its tags |
-| `noreload` | A flag, not a tag: no reload prompt at the end of the run. The library shows no prompt yet. |
+| `noreload` | A flag, not a tag: no [reload prompt](#reload-prompt) at the end of the run. |
 
 An unknown tag prints the known tags and runs nothing. `Run` returns `true` when a run started. A run that picks no step (no step has a default tag, or none is registered) saves a failed case, so it never reads as a pass.
 
@@ -143,8 +143,9 @@ An unknown tag prints the known tags and runs nothing. `Run` returns `true` when
 | --- | --- | --- |
 | `suite` | `"Verify"` | Name of the saved suite. |
 | `defaultTags` | `{ "core", "recent" }` | Tags used when none are asked for. |
-| `printLine` | `print` | Prints the step list, tag errors, dots and counts. |
+| `printLine` | `print` | Prints the step list, tag errors, dots, counts and the `noreload` line. |
 | `printHeader` | `print` | Prints the suite name above the counts. |
+| `createFrame` | `CreateFrame` | Builds the reload prompt's frames. |
 
 | Step field | Default | Meaning |
 | --- | --- | --- |
@@ -184,6 +185,18 @@ selection = {
 ```
 
 A note, `Verify ran X of Y steps`, is added when the run ends. A run that never ends stays marked running, and the last name in `ran` is the step it reached.
+
+### Reload prompt
+
+The game writes SavedVariables only on `/reload` or logout, and addon code may call `ReloadUI` only from a click. So when a run ends, the library shows a small frame in the middle of the screen, above the results window:
+
+| Part | Effect |
+| --- | --- |
+| Text | `Verify finished: X of Y steps. Click Reload to save results.` |
+| **Reload** | Reloads the interface. |
+| Close | Hides the frame without reloading. |
+
+With `noreload` there is no frame; the run prints `Results save on the next /reload.` instead. The library has one such frame, built the first time it is needed. Starting any run, from any `NewVerify`, hides it, so **Reload** is not left on screen to cut that run off. It is not a `StaticPopup`, which taints on gamepad.
 
 ## Saved results
 
