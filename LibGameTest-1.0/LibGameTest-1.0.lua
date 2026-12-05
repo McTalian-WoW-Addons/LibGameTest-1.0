@@ -236,10 +236,34 @@ function lib:NewResultsStore(opts)
 	return store
 end
 
+-- How many cases a run skipped. An earlier run has no case list, only `skipCount`.
+local function skippedCount(entry)
+	if not entry.cases then
+		return entry.skipCount or 0
+	end
+	local n = 0
+	for _, c in ipairs(entry.cases) do
+		if c.skip then
+			n = n + 1
+		end
+	end
+	return n
+end
+
+-- A finished run that skipped cases and neither passed nor failed any.
+local function onlySkipped(entry)
+	return entry.successes == 0 and (entry.failures or 0) == 0 and skippedCount(entry) > 0
+end
+
 -- A copy of a finished run for the history list: no nested history or case list, notes
--- trimmed. `caseCount` stays so the next run can show its progress.
+-- trimmed. `caseCount` stays so the next run can show its progress, and `skipCount` so an
+-- earlier run that only skipped does not read as a pass.
 function Store:_archive(entry)
-	local item = { caseCount = entry.cases and #entry.cases or entry.caseCount }
+	local skips = skippedCount(entry)
+	local item = {
+		caseCount = entry.cases and #entry.cases or entry.caseCount,
+		skipCount = skips > 0 and skips or nil,
+	}
 	for k, v in pairs(entry) do
 		if k ~= "history" and k ~= "notes" and k ~= "cases" then
 			item[k] = v
@@ -510,6 +534,10 @@ local function runSummary(entry)
 	local counts
 	if entry.successes then
 		counts = entry.successes .. " passed, " .. (entry.failures or 0) .. " failed"
+		local skips = skippedCount(entry)
+		if skips > 0 then
+			counts = counts .. ", " .. skips .. " skipped"
+		end
 	else
 		counts = #(entry.notes or {}) .. " notes"
 	end
@@ -544,11 +572,18 @@ function Store:Format(opts)
 			local mark = (entry.failures or 0) > 0 and "FAIL" or (entry.successes and "PASS" or "NOTES")
 			if entry.running then
 				mark = self:IsRunning(suite) and "RUNNING" or "DID NOT FINISH"
+			elseif onlySkipped(entry) then
+				mark = "SKIPPED"
 			end
 			add("== " .. suite .. " [" .. mark .. "] ==")
 			add(runSummary(entry))
 			for _, line in ipairs(entry.failed or {}) do
 				add("  x " .. line)
+			end
+			for _, c in ipairs(entry.cases or {}) do
+				if c.skip then
+					add("  - " .. c.name .. ": skipped, " .. c.skip)
+				end
 			end
 			if opts.notes ~= false then
 				for _, line in ipairs(entry.notes or {}) do
@@ -1106,6 +1141,7 @@ local STATUS_TEXT = {
 	running = YELLOW .. "Running|r",
 	unfinished = RED .. "Did not finish|r",
 	notes = GREY .. "Notes only|r",
+	skipped = GREY .. "Skipped|r",
 	none = GREY .. "Not run|r",
 }
 local STATUS_ICON = {
@@ -1114,6 +1150,7 @@ local STATUS_ICON = {
 	running = ICON.running,
 	unfinished = ICON.fail,
 	notes = GREY .. "-|r",
+	skipped = GREY .. "-|r",
 	none = GREY .. "-|r",
 }
 
@@ -1128,6 +1165,8 @@ local function suiteStatus(store, suite, entry)
 		return "unfinished"
 	elseif (entry.failures or 0) > 0 then
 		return "fail"
+	elseif onlySkipped(entry) then
+		return "skipped"
 	elseif entry.successes then
 		return "pass"
 	end
@@ -1156,11 +1195,20 @@ local function counts(entry)
 	return entry.successes, entry.failures
 end
 
-local function countText(ok, bad)
+local function countText(ok, bad, skips)
 	if not ok then
 		return ""
 	end
-	return GREEN .. ok .. "|r" .. (bad and bad > 0 and (" / " .. RED .. bad .. "|r") or "")
+	return GREEN
+		.. ok
+		.. "|r"
+		.. (bad and bad > 0 and (" / " .. RED .. bad .. "|r") or "")
+		.. (skips and skips > 0 and ("  " .. GREY .. skips .. " skipped|r") or "")
+end
+
+local function entryCountText(entry)
+	local ok, bad = counts(entry)
+	return countText(ok, bad, entry and skippedCount(entry))
 end
 
 --- Create a window that shows a results store: a list of suites with pass/fail markers, and
@@ -1426,24 +1474,29 @@ function Window:_detailItems(suite, entry, status)
 	for _, c in ipairs(cases) do
 		local name = c.section or "Assertions"
 		if not sections[name] then
-			sections[name] = { ok = 0, bad = 0 }
+			sections[name] = { ok = 0, bad = 0, skips = 0 }
 			order[#order + 1] = name
 		end
 		local s = sections[name]
 		s[#s + 1] = c
 		if c.ok then
 			s.ok = s.ok + 1
-		elseif not c.skip then
+		elseif c.skip then
+			s.skips = s.skips + 1
+		else
 			s.bad = s.bad + 1
 		end
 	end
 	local lastSection = order[#order]
 	for _, name in ipairs(order) do
 		local s = sections[name]
-		-- Open by default: a section with a failure, or the one a live run is in.
-		local default = s.bad > 0 or (status == "running" and name == lastSection)
-		local icon = s.bad > 0 and ICON.fail or ICON.pass
-		if self:_group(items, suite .. "\0" .. name, default, icon .. " " .. name .. "  " .. countText(s.ok, s.bad), 0) then
+		-- Open by default: a section with a failure, one that only skipped (to show why), or
+		-- the one a live run is in.
+		local allSkipped = s.skips > 0 and s.ok == 0 and s.bad == 0
+		local default = s.bad > 0 or allSkipped or (status == "running" and name == lastSection)
+		local icon = s.bad > 0 and ICON.fail or (allSkipped and STATUS_ICON.skipped or ICON.pass)
+		local label = icon .. " " .. name .. "  " .. countText(s.ok, s.bad, s.skips)
+		if self:_group(items, suite .. "\0" .. name, default, label, 0) then
 			for _, c in ipairs(s) do
 				local mark = c.skip and STATUS_ICON.none or (c.ok and ICON.pass or ICON.fail)
 				items[#items + 1] = { text = mark .. " " .. c.name, indent = 18 }
@@ -1479,6 +1532,7 @@ function Window:_detailItems(suite, entry, status)
 			for i, run in ipairs(history) do
 				local runStatus = run.running and "unfinished"
 					or ((run.failures or 0) > 0 and "fail")
+					or (onlySkipped(run) and "skipped")
 					or (run.successes and "pass")
 					or "notes"
 				local key = suite .. "\0history" .. i
@@ -1487,7 +1541,7 @@ function Window:_detailItems(suite, entry, status)
 					.. " "
 					.. (run.time or "?")
 					.. "  "
-					.. countText(run.successes, run.failures)
+					.. countText(run.successes, run.failures, skippedCount(run))
 					.. GREY
 					.. "  "
 					.. tostring(run.addonVersion or "")
@@ -1526,7 +1580,7 @@ function Window:Refresh()
 		local entry = store:Get(suite)
 		local status = suiteStatus(store, suite, entry)
 		listItems[#listItems + 1] = {
-			text = STATUS_ICON[status] .. " " .. suite .. "  " .. countText(counts(entry)),
+			text = STATUS_ICON[status] .. " " .. suite .. "  " .. entryCountText(entry),
 			selected = suite == self.selected,
 			onClick = function()
 				self.selected = suite
@@ -1561,7 +1615,7 @@ function Window:Refresh()
 	self.header:Show()
 	self.subHeader:Show()
 
-	self.header:SetText((suite or "") .. "  " .. STATUS_TEXT[status] .. "  " .. countText(counts(entry)))
+	self.header:SetText((suite or "") .. "  " .. STATUS_TEXT[status] .. "  " .. entryCountText(entry))
 	local meta = {}
 	if entry then
 		for _, key in ipairs({ "time", "addonVersion", "interface", "build" }) do

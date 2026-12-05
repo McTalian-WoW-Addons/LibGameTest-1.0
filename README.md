@@ -167,6 +167,8 @@ Name cases `Area: what`. A name used twice in one run keeps only the later case 
 
 Each step runs in `pcall`. A step that raises an error, or an async step that times out, adds a failed case and the run continues. An error inside a later callback of an async step is outside that `pcall`, so the step shows as timed out. After a step ends, calls on its `ctx` do nothing.
 
+`store:Format` and the results window show how many cases were skipped and why. A run that only skipped is marked skipped rather than passed. An earlier run in `history` keeps the number as `skipCount`.
+
 Besides the usual fields, the saved suite holds `selection`:
 
 ```lua
