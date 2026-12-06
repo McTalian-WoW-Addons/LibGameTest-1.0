@@ -1,7 +1,8 @@
 --- LibGameTest-1.0
 --- An in-game test runner, a results store that survives a /reload and keeps a short history,
---- a tagged step runner, a results window, a wait-for-items helper and a stack of debug
---- buttons, for WoW addons that want to check themselves on every client.
+--- a tagged step runner that ends with a reload button, a results window, a wait-for-items
+--- helper and a stack of debug buttons, for WoW addons that want to check themselves on every
+--- client.
 ---
 --- The results store writes `testResults[suite]` in a fixed shape (see README) so a tool
 --- outside the game can read the SavedVariables file after a reload and report a pass/fail
@@ -12,7 +13,7 @@
 ---@class LibGameTest
 local lib
 
-local MAJOR, MINOR = "LibGameTest-1.0", 3
+local MAJOR, MINOR = "LibGameTest-1.0", 4
 if LibStub then
 	lib = LibStub:NewLibrary(MAJOR, MINOR)
 	if not lib then
@@ -724,7 +725,7 @@ Verify.__index = Verify
 
 --- Create a step runner that saves its results in `store`.
 ---@param store LibGameTestStore
----@param opts? {suite?: string, printLine?: fun(msg: string), printHeader?: fun(msg: string), defaultTags?: string[]}
+---@param opts? {suite?: string, printLine?: fun(msg: string), printHeader?: fun(msg: string), defaultTags?: string[], createFrame?: function}
 --- `suite` (default "Verify") names the saved suite. `defaultTags` (default `core` and
 --- `recent`) pick the steps when no tag is asked for.
 ---@return LibGameTestVerify
@@ -739,6 +740,7 @@ function lib:NewVerify(store, opts)
 	verify.steps = {}
 	verify.running = false
 	verify.noReload = false
+	verify.createFrame = opts.createFrame
 	verify.runner = lib:NewRunner(
 		verify.suite,
 		store:RunnerOptions({
@@ -803,7 +805,8 @@ end
 
 --- Run the steps the words pick, one after another. `list` prints every step with its tags
 --- and runs nothing; `all` picks every step; `noreload` asks for no reload prompt; any other
---- word is a tag; no tags picks the steps with a default tag.
+--- word is a tag; no tags picks the steps with a default tag. A run that ends without
+--- `noreload` shows a frame with a Reload button.
 ---@param words? string|string[] e.g. the slash command's message
 ---@return boolean started false for `list`, an unknown tag, or while a run is going
 function Verify:Run(words)
@@ -855,6 +858,11 @@ function Verify:Run(words)
 		end
 	end
 
+	-- An earlier run's prompt must not offer a reload that would cut this one off.
+	if lib.reloadPrompt then
+		lib.reloadPrompt:Hide()
+	end
+
 	self.running = true
 	self.noReload = parsed.noreload == true
 	self.selection = selection
@@ -892,6 +900,68 @@ function Verify:_advance(selected, index, total)
 	self.runner:displayResults()
 	self.store:Finish(self.suite)
 	self.running = false
+	self:_promptReload(total)
+end
+
+-- The library's one reload prompt. A frame of its own rather than a StaticPopup, which
+-- taints on gamepad; the reload has to come from a click because ReloadUI is protected.
+local function reloadPrompt(createFrame)
+	if lib.reloadPrompt then
+		return lib.reloadPrompt
+	end
+	-- Clients without the template have SetBackdrop on every frame.
+	local frame = createFrame("Frame", nil, UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
+	frame:SetSize(360, 100)
+	frame:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
+	-- Above the results window, whose Run button can start the run.
+	frame:SetFrameStrata("FULLSCREEN_DIALOG")
+	-- A click on the background must not reach what is behind.
+	frame:EnableMouse(true)
+	if frame.SetBackdrop then
+		frame:SetBackdrop({
+			bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+			edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+			tile = true,
+			tileSize = 32,
+			edgeSize = 32,
+			insets = { left = 11, right = 12, top = 12, bottom = 11 },
+		})
+	end
+
+	local text = frame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+	text:SetPoint("TOP", frame, "TOP", 0, -24)
+	text:SetWidth(300)
+	frame.text = text
+
+	local reload = createFrame("Button", nil, frame, "UIPanelButtonTemplate")
+	reload:SetSize(120, 24)
+	reload:SetPoint("BOTTOM", frame, "BOTTOM", 0, 18)
+	reload:SetText("Reload")
+	reload:SetScript("OnClick", function()
+		ReloadUI()
+	end)
+
+	local close = createFrame("Button", nil, frame, "UIPanelCloseButton")
+	close:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -4, -4)
+	close:SetScript("OnClick", function()
+		frame:Hide()
+	end)
+
+	lib.reloadPrompt = frame
+	return frame
+end
+
+-- Saved variables reach disk only on a reload or logout, so a finished run asks for one.
+function Verify:_promptReload(total)
+	local createFrame = self.createFrame or CreateFrame
+	if self.noReload or not createFrame then
+		self.printLine("Results save on the next /reload.")
+		return
+	end
+	local frame = reloadPrompt(createFrame)
+	local message = "Verify finished: %d of %d steps. Click Reload to save results."
+	frame.text:SetText(message:format(#self.selection.ran, total))
+	frame:Show()
 end
 
 function Verify:_stepFailed(name, what, err)
