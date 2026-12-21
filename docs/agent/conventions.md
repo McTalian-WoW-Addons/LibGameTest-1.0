@@ -8,6 +8,14 @@ LibGameTest-1.0 is a library, not an addon. It differs from an addon repo in thr
 - Embedders load it through their own include chain; the file registers with `LibStub:NewLibrary("LibGameTest-1.0", MINOR)` and returns early when that version or newer is loaded. Bump `MINOR` when shipped behavior changes: each feat PR so far did, and `NewLibrary` returns nil on an equal or older `MINOR`, so an unbumped change never loads over an installed copy.
 - Without `LibStub` the file builds a plain table, so specs load it with `loadfile` (`assert(loadfile("LibGameTest-1.0/LibGameTest-1.0.lua"))()`).
 
+## WoW API
+
+- Guard `GetBuildInfo`, `BackdropTemplateMixin` and `C_Timer` before use; the guarded and unguarded sites are listed under Flavor guards.
+
+## Strings
+
+- The library has no locale table (`L`); its strings are its own.
+
 ## Module style
 
 - No `local addonName, ns = ...` header and no `L` locale table; strings in the library are its own.
@@ -27,4 +35,4 @@ LibGameTest-1.0 is a library, not an addon. It differs from an addon repo in thr
 
 ## Packaging
 
-- `.pkgmeta` packages `LibGameTest-1.0` and ignores `spec`, `Makefile`, `README.md`, `.busted`, the rockspec, `.github`, `docs` and `.claude`.
+- `.pkgmeta` packages `LibGameTest-1.0` and ignores `spec`, `Makefile`, `README.md`, `.busted`, the rockspec, `.github`, `docs`, `.claude` and `CLAUDE.md`.

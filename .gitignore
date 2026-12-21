@@ -1,3 +1,5 @@
 luacov.*.out
 luacov-html/
 .DS_Store
+.claude/worktrees/
+.claude/.last-checks.json

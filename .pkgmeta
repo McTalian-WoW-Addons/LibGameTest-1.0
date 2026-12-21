@@ -9,3 +9,4 @@ ignore:
   - .github
   - docs
   - .claude
+  - CLAUDE.md
