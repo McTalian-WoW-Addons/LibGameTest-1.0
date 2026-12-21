@@ -10,11 +10,11 @@ LibGameTest-1.0 is a library, not an addon. It differs from an addon repo in thr
 
 ## WoW API
 
-- Nothing recorded yet.
+- Guard `GetBuildInfo`, `BackdropTemplateMixin` and `C_Timer` before use; the guarded and unguarded sites are listed under Flavor guards.
 
 ## Strings
 
-- Nothing recorded yet.
+- The library has no locale table (`L`); its strings are its own.
 
 ## Module style
 
@@ -35,4 +35,4 @@ LibGameTest-1.0 is a library, not an addon. It differs from an addon repo in thr
 
 ## Packaging
 
-- `.pkgmeta` packages `LibGameTest-1.0` and ignores `spec`, `Makefile`, `README.md`, `.busted`, the rockspec, `.github`, `docs` and `.claude`.
+- `.pkgmeta` packages `LibGameTest-1.0` and ignores `spec`, `Makefile`, `README.md`, `.busted`, the rockspec, `.github`, `docs`, `.claude` and `CLAUDE.md`.
