@@ -7,3 +7,5 @@ ignore:
   - .busted
   - libgametest-1.0-1.rockspec
   - .github
+  - docs
+  - .claude
