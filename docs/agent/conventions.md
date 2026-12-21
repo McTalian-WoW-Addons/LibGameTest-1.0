@@ -5,8 +5,8 @@ LibGameTest-1.0 is a library, not an addon. It differs from an addon repo in thr
 ## Structure
 
 - `LibGameTest-1.0/` holds `LibGameTest-1.0.lua` and `lib.xml`; `lib.xml` loads the Lua file.
-- Embedders load it through their own include chain; the file registers with `LibStub:NewLibrary("LibGameTest-1.0", MINOR)` and returns early when that version or newer is loaded. Bump `MINOR` when shipped behavior changes.
-- Without `LibStub` the file builds a plain table, so specs load it with `dofile`.
+- Embedders load it through their own include chain; the file registers with `LibStub:NewLibrary("LibGameTest-1.0", MINOR)` and returns early when that version or newer is loaded.
+- Without `LibStub` the file builds a plain table, so specs load it with `loadfile` (`assert(loadfile("LibGameTest-1.0/LibGameTest-1.0.lua"))()`).
 
 ## Module style
 
@@ -15,8 +15,9 @@ LibGameTest-1.0 is a library, not an addon. It differs from an addon repo in thr
 
 ## Flavor guards
 
-- The library loads on every flavor in `.claude/repo.json` (classic_era, tbc_anniversary, mop_classic, retail, forever).
-- Globals that do not exist everywhere are tested before use: `GetBuildInfo`, `BackdropTemplateMixin`, `C_Timer` (at load time).
+- Rule: guard any API that is missing on a declared flavor (classic_era, tbc_anniversary, mop_classic, retail, forever per `.claude/repo.json`). Loading on every declared flavor is not verified.
+- Guarded today: `GetBuildInfo` (`LibGameTest-1.0.lua:315`, in the store's metadata code), `BackdropTemplateMixin` (`:913`), `C_Timer` only in `Window:_scheduleRefresh` (`:1719`).
+- Not guarded per flavor today: `C_Timer.After` in the verify code (`:887`, `:994`, `:1029`, `:1048`), plus any other client API the file calls without a check.
 
 ## Testing
 
